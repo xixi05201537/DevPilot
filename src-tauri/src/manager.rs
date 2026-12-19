@@ -1,0 +1,1057 @@
+use crate::{
+    platform::Tree,
+    readiness::Readiness,
+    scan::{artifact, Service},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Read,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Task {
+    Run,
+    Build,
+    Install,
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn crash_retries_have_a_limit_and_can_be_cancelled() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "root": std::env::temp_dir(), "jdk":"", "args":[],
+            "service": {"dir":"@manual/retry", "name":"retry", "module":"", "kind":"manual",
+                "class":"", "profile":"", "manual":{"command":if cfg!(windows){"exit /b 7"}else{"exit 7"},"ready":""},
+                "runtime":{"retries":2,"delay":1}}
+        })).unwrap();
+        let mut manager = Manager::default();
+        let id = spec.id();
+        manager.action(spec.clone(), "start").unwrap();
+        let wait_for_exit = |manager: &mut Manager| {
+            manager
+                .slots
+                .get_mut(&id)
+                .unwrap()
+                .proc
+                .as_mut()
+                .unwrap()
+                .child
+                .wait()
+                .unwrap();
+            manager.tick();
+        };
+        for count in 1..=2 {
+            wait_for_exit(&mut manager);
+            let slot = manager.slots.get_mut(&id).unwrap();
+            assert_eq!(slot.state.phase, "retrying");
+            assert_eq!(slot.attempts, count);
+            let retry = slot.retry.as_mut().unwrap();
+            assert!(retry.0 > Instant::now());
+            retry.0 = Instant::now();
+            manager.tick();
+        }
+        wait_for_exit(&mut manager);
+        assert_eq!(manager.slots[&id].state.phase, "failed");
+        assert!(manager.slots[&id].retry.is_none());
+        manager.action(spec.clone(), "start").unwrap();
+        wait_for_exit(&mut manager);
+        assert!(manager.slots[&id].retry.is_some());
+        manager.action(spec, "stop").unwrap();
+        assert!(manager.slots[&id].retry.is_none());
+        assert_eq!(manager.slots[&id].state.phase, "stopped");
+    }
+}
+
+fn shell(line: &str) -> Result<Command, String> {
+    if line.trim().is_empty() || line.contains(['\r', '\n', '\0']) {
+        return Err("请填写单行启动命令".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd.exe");
+        // /S removes the outer pair only. Preserve quotes around paths and arguments.
+        cmd.args(["/D", "/S", "/C"]).raw_arg(format!("\"{line}\""));
+        Ok(cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(if cfg!(target_os = "macos") {
+            "/bin/zsh"
+        } else {
+            "/bin/sh"
+        });
+        cmd.args(["-c", line]);
+        Ok(cmd)
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Spec {
+    pub root: String,
+    pub service: Service,
+    pub jdk: String,
+    pub args: Vec<String>,
+}
+impl Spec {
+    pub fn rt(&self) -> crate::runtime::Runtime {
+        serde_json::from_value(self.service.runtime.clone()).unwrap_or_default()
+    }
+    pub fn id(&self) -> String {
+        format!("{}|{}", self.root, self.service.dir)
+    }
+    fn command(&self, task: Task) -> Result<(Command, String), String> {
+        let root = Path::new(&self.root);
+        let s = &self.service;
+        let rt = self.rt();
+        let dir = root.join(&s.dir);
+        let mut cmd;
+        let msg;
+        if let Some(manual) = &s.manual {
+            if task != Task::Run
+                || !s.dir.starts_with("@manual/")
+                || !root.is_absolute()
+                || !root.is_dir()
+            {
+                return Err("请检查自定义服务的工作目录和启动配置".into());
+            }
+            cmd = shell(&manual.command)?;
+            msg = format!("启动自定义服务 · {}", s.name);
+        } else if s.dir == "@web" {
+            if !["npm", "pnpm", "yarn"].contains(&s.kind.as_str())
+                || !["dev", "serve", "start"].contains(&s.class.as_str())
+            {
+                return Err("前端命令无效".into());
+            }
+            let name = if cfg!(windows) {
+                format!("{}.cmd", s.kind)
+            } else {
+                s.kind.clone()
+            };
+            let exe = if cfg!(windows) {
+                Path::new(&rt.node).join(&name)
+            } else {
+                Path::new(&rt.node).join("bin").join(&name)
+            };
+            cmd = if !rt.node.is_empty() && exe.is_file() {
+                Command::new(exe)
+            } else {
+                Command::new(name)
+            };
+            if task == Task::Install {
+                cmd.arg("install");
+                msg = format!("正在安装依赖 · {} install", s.kind)
+            } else {
+                cmd.args(["run", &s.class]);
+                msg = format!("{} run {}", s.kind, s.class)
+            }
+        } else {
+            let bin = Path::new(&self.jdk).join("bin");
+            if task == Task::Build && s.kind == "Maven" {
+                (cmd, msg) = crate::maven::build(root, &dir, &rt.maven)?;
+            } else if task == Task::Build {
+                let exe = if cfg!(windows) {
+                    "gradlew.bat"
+                } else {
+                    "gradlew"
+                };
+                let wrapper = root.join(exe);
+                cmd = if wrapper.is_file() {
+                    Command::new(wrapper)
+                } else {
+                    Command::new(if cfg!(windows) {
+                        "gradle.bat"
+                    } else {
+                        "gradle"
+                    })
+                };
+                let task = if s.dir == "." {
+                    ":bootJar".into()
+                } else {
+                    format!(":{}:bootJar", s.dir.replace('/', ":"))
+                };
+                cmd.args([&task, "-x", "test", "--no-parallel", "--console=plain"]);
+                msg = format!("Gradle {task}")
+            } else {
+                cmd = if self.jdk.is_empty() {
+                    Command::new("java")
+                } else {
+                    Command::new(bin.join(if cfg!(windows) { "java.exe" } else { "java" }))
+                };
+                cmd.arg("-Dfile.encoding=UTF-8");
+                if let Some(m) = s.heap {
+                    cmd.arg(format!("-Xmx{m}m"));
+                }
+                let profile = if rt.profile.is_empty() {
+                    &s.profile
+                } else {
+                    &rt.profile
+                };
+                if !profile.is_empty() {
+                    cmd.arg(format!("-Dspring.profiles.active={profile}"));
+                }
+                if rt.debug > 0 {
+                    cmd.arg(format!("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:{}",rt.debug));
+                }
+                cmd.args(&self.args);
+                if s.kind == "Maven" {
+                    let cp = crate::maven::classpath(&dir, &s.class)
+                        .ok_or("尚未生成 Maven 运行依赖，请选择「编译并启动」")?;
+                    cmd.arg("-cp").arg(cp).arg(&s.class);
+                    msg = format!("启动 Maven 主类 {}", s.class);
+                } else {
+                    let jar = artifact(&dir, &s.kind)
+                        .ok_or("没有可运行的 JAR，请先选择「编译并启动」")?;
+                    cmd.arg("-jar").arg(&jar);
+                    msg = format!("启动 {}", jar.display());
+                }
+            }
+            if !self.jdk.is_empty() {
+                if !bin.is_dir() {
+                    return Err(format!("JDK 目录无效：{}", self.jdk));
+                }
+                cmd.env("JAVA_HOME", &self.jdk);
+            }
+        }
+        rt.prepare(&mut cmd, &self.jdk)?;
+        if cmd.get_current_dir().is_none() {
+            cmd.current_dir(root);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Ok((cmd, msg))
+    }
+}
+#[derive(Serialize, Clone)]
+pub struct Line {
+    pub seq: u64,
+    pub time: String,
+    pub kind: String,
+    pub text: String,
+}
+#[derive(Default, Clone)]
+struct Logs(Arc<Mutex<LogBuffer>>);
+#[derive(Default)]
+struct LogBuffer {
+    sink: Option<crate::archive::Sink>,
+    lines: VecDeque<Line>,
+    bytes: usize,
+    hint: String,
+}
+// One sequence across all pipes orders simultaneous output, including across midnight.
+static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+impl Logs {
+    fn add(&self, kind: &str, msg: &str) {
+        let mut g = self.0.lock().unwrap();
+        if let Some(h) = crate::runtime::diagnose(msg) {
+            g.hint = h.into()
+        }
+        let now = chrono::Local::now();
+        let time = now.format("%H:%M:%S%.3f").to_string();
+        if let Some(sink) = &g.sink {
+            sink.write(
+                now.format("%Y-%m-%d").to_string(),
+                format!("{time} [{}] {msg}\n", kind.to_ascii_uppercase()),
+            );
+        }
+        if let Some(last) = g.lines.back() {
+            if last.kind == kind && msg.starts_with("Build finished at ") && last.text == msg {
+                return;
+            }
+            if kind == "progress" && last.kind == "progress" {
+                let old = g.lines.pop_back().unwrap();
+                g.bytes -= old.text.len();
+            }
+        }
+        let line = Line {
+            seq: LOG_SEQ.fetch_add(1, Ordering::SeqCst) + 1,
+            time,
+            kind: kind.into(),
+            text: msg.into(),
+        };
+        while g.lines.len() >= 1200 || g.bytes + line.text.len() > 4 * 1024 * 1024 {
+            let Some(old) = g.lines.pop_front() else {
+                break;
+            };
+            g.bytes -= old.text.len();
+        }
+        g.bytes += line.text.len();
+        g.lines.push_back(line);
+    }
+    fn pipe(
+        &self,
+        stream: impl Read + Send + 'static,
+        kind: &'static str,
+        monitor: Option<Arc<Readiness>>,
+    ) {
+        let log = self.clone();
+        thread::spawn(move || {
+            if let Err(e) = crate::terminal::decode(stream, |msg, redraw| {
+                log.add(crate::terminal::category(kind, msg, redraw), msg);
+                if let Some(m) = &monitor {
+                    m.observe(msg);
+                }
+            }) {
+                log.add("err", &format!("日志读取中断：{e}"))
+            }
+        });
+    }
+}
+#[derive(Default, Clone, Serialize)]
+pub struct Status {
+    pub phase: String,
+    pub pid: Option<u32>,
+    pub seconds: u64,
+    pub memory: Option<u64>,
+    pub cpu: Option<f64>,
+    pub health: String,
+    pub hint: String,
+    pub started: i64,
+}
+struct Running {
+    child: Child,
+    tree: Tree,
+    since: Instant,
+    prev: Option<(Instant, f64)>,
+    spec: Spec,
+    task: Task,
+    monitor: Option<Arc<Readiness>>,
+    probe: Option<Arc<std::sync::atomic::AtomicU8>>,
+}
+#[derive(Default)]
+struct Slot {
+    proc: Option<Running>,
+    retry: Option<(Instant, Spec)>,
+    attempts: u8,
+    state: Status,
+    logs: Logs,
+}
+impl Slot {
+    fn start(&mut self, spec: Spec, task: Task) -> Result<(), String> {
+        self.logs.0.lock().unwrap().hint.clear();
+        let (mut cmd, msg) = spec.command(task)?;
+        self.logs.add("system", &msg);
+        let (mut child, tree) = Tree::launch(&mut cmd).map_err(|e| {
+            format!(
+                "无法启动 {}，请检查路径和工具安装。{e}",
+                cmd.get_program().to_string_lossy()
+            )
+        })?;
+        // Never reuse a monitor. Pipes from a stopped process can drain after restart.
+        let monitor = (task == Task::Run).then(|| {
+            if let Some(manual) = &spec.service.manual {
+                return Arc::new(Readiness::manual(&manual.ready));
+            }
+            if spec.service.kind == "Maven" && spec.service.module == "Java" {
+                return Arc::new(Readiness::manual(""));
+            }
+            Arc::new(Readiness::new(
+                spec.service.dir == "@web",
+                &spec.service.class,
+            ))
+        });
+        self.logs
+            .pipe(child.stdout.take().unwrap(), "out", monitor.clone());
+        self.logs
+            .pipe(child.stderr.take().unwrap(), "err", monitor.clone());
+        self.state = Status {
+            phase: match task {
+                Task::Build => "building",
+                Task::Run => "starting",
+                Task::Install => "installing",
+            }
+            .into(),
+            started: chrono::Utc::now().timestamp_millis(),
+            pid: Some(child.id()),
+            ..Default::default()
+        };
+        let probe = if task == Task::Run {
+            spec.rt().probe()
+        } else {
+            None
+        };
+        self.proc = Some(Running {
+            probe,
+            child,
+            tree,
+            since: Instant::now(),
+            prev: None,
+            spec,
+            task,
+            monitor,
+        });
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), String> {
+        self.retry = None;
+        self.attempts = 0;
+        if let Some(p) = &mut self.proc {
+            p.tree.stop(&mut p.child).map_err(|e| e.to_string())?;
+            self.logs.add(
+                "system",
+                if p.task == Task::Install {
+                    "已取消依赖安装"
+                } else {
+                    "已停止服务进程"
+                },
+            )
+        }
+        self.proc = None;
+        self.state = Status {
+            phase: "stopped".into(),
+            ..Default::default()
+        };
+        Ok(())
+    }
+    fn fail(&mut self, err: &str) {
+        self.logs.add("err", err);
+        if self.proc.is_none() {
+            self.state = Status {
+                phase: "failed".into(),
+                ..Default::default()
+            }
+        }
+    }
+    fn update(&mut self) {
+        let Some(p) = &mut self.proc else { return };
+        match p.child.try_wait() {
+            Ok(Some(code)) => {
+                let proc = self.proc.take().unwrap();
+                let task = proc.task;
+                let spec = proc.spec;
+                drop(proc.tree);
+                self.state = Status {
+                    phase: "stopped".into(),
+                    ..Default::default()
+                };
+                if !code.success() {
+                    if spec.service.dir.starts_with("@manual/auto-")
+                        && matches!(code.code(), Some(9009 | 127 | 1))
+                    {
+                        self.logs.add("system", &format!("请核对 {} 的启动命令和依赖。若提示找不到命令，可在「启动配置」中填写工具的完整路径。", spec.service.kind));
+                    }
+                    self.fail(&format!(
+                        "{}异常结束 · {code}",
+                        match task {
+                            Task::Build => "编译",
+                            Task::Run => "服务",
+                            Task::Install => "安装依赖",
+                        }
+                    ));
+                    if task == Task::Run {
+                        let rt = spec.rt();
+                        if rt.notify {
+                            crate::system::notify(&spec.service.name);
+                        }
+                        if self.attempts < rt.retries.min(10) {
+                            self.attempts += 1;
+                            let delay = rt.delay.clamp(1, 300);
+                            self.logs.add(
+                                "system",
+                                &format!(
+                                    "异常退出，将在 {delay} 秒后进行第 {} 次重启",
+                                    self.attempts
+                                ),
+                            );
+                            self.state.phase = "retrying".into();
+                            self.retry = Some((Instant::now() + Duration::from_secs(delay), spec));
+                        }
+                    }
+                } else if task == Task::Install {
+                    self.logs.add("system", "依赖安装完成，可以点击「启动」");
+                } else if task == Task::Build {
+                    self.logs.add("system", "编译成功");
+                    if let Err(e) = self.start(spec, Task::Run) {
+                        self.fail(&e)
+                    }
+                } else {
+                    self.logs.add("system", "服务已退出")
+                }
+            }
+            Ok(None) => {
+                self.state.seconds = p.since.elapsed().as_secs();
+                if let Some(m) = &p.monitor {
+                    let mut phase = m.phase(self.state.seconds);
+                    if let Some(check) = &p.probe {
+                        let value = check.load(Ordering::Relaxed);
+                        self.state.health = match value {
+                            1 => "健康",
+                            2 => "未通过",
+                            _ => "检测中",
+                        }
+                        .into();
+                        if phase != "failed" {
+                            phase = if value == 1 {
+                                "running"
+                            } else if self.state.seconds >= 180 {
+                                "unconfirmed"
+                            } else {
+                                "starting"
+                            };
+                        }
+                    }
+                    if phase != self.state.phase {
+                        self.state.phase = phase.into();
+                        if phase == "unconfirmed" {
+                            self.logs.add(
+                                "system",
+                                "3 分钟内未检测到启动完成日志，仍会继续监听。请查看服务日志。",
+                            );
+                        }
+                    }
+                }
+                if p.prev
+                    .is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(950))
+                {
+                    if let Some((memory, cpu)) = Tree::metrics(&p.child) {
+                        self.state.memory = Some(memory);
+                        if let Some((time, prev)) = p.prev {
+                            let ratio = (cpu - prev).max(0.) / time.elapsed().as_secs_f64();
+                            self.state.cpu = Some((ratio * 1000.).round() / 10.);
+                        }
+                        p.prev = Some((Instant::now(), cpu))
+                    }
+                }
+            }
+            Err(e) => self.logs.add("err", &e.to_string()),
+        }
+    }
+}
+struct Waiting {
+    spec: Spec,
+    needs: Vec<String>,
+    deadline: Instant,
+}
+
+fn schedule(ids: &[String], deps: &HashMap<String, Vec<String>>) -> Result<Vec<usize>, String> {
+    let mut order = Vec::new();
+    let mut done = std::collections::HashSet::new();
+    while order.len() < ids.len() {
+        let before = order.len();
+        for (i, id) in ids.iter().enumerate() {
+            if !done.contains(id)
+                && deps
+                    .get(id)
+                    .is_none_or(|ds| ds.iter().all(|d| done.contains(d)))
+            {
+                done.insert(id.clone());
+                order.push(i);
+            }
+        }
+        if order.len() == before {
+            return Err("组合包含循环依赖、重复成员或缺失的依赖".into());
+        }
+    }
+    Ok(order)
+}
+#[derive(Default)]
+pub struct Manager {
+    waiting: HashMap<String, Waiting>,
+    pub archive: Option<crate::archive::Archive>,
+    slots: HashMap<String, Slot>,
+    closing: bool,
+}
+impl Manager {
+    pub fn action(&mut self, spec: Spec, op: &str) -> Result<(), String> {
+        if self.closing {
+            return Err("正在退出".into());
+        }
+        let id = spec.id();
+        if self.waiting.contains_key(&id) {
+            if op == "stop" {
+                self.waiting.remove(&id);
+                self.slots[&id].logs.add("system", "已取消等待依赖");
+            } else {
+                return Err("正在等待组合依赖，请先取消等待".into());
+            }
+        }
+        if op != "stop" {
+            let wanted = [spec.service.port, spec.service.extra]
+                .into_iter()
+                .flatten()
+                .chain(spec.service.ports.values().copied())
+                .collect::<Vec<_>>();
+            for (id, other) in &self.slots {
+                if let Some(p) = &other.proc {
+                    if *id == spec.id() {
+                        continue;
+                    }
+                    for n in [p.spec.service.port, p.spec.service.extra]
+                        .into_iter()
+                        .flatten()
+                        .chain(p.spec.service.ports.values().copied())
+                    {
+                        if wanted.contains(&n) {
+                            return Err(format!("端口 {n} 与 {} 的配置冲突", p.spec.service.name));
+                        }
+                    }
+                }
+            }
+        }
+        let slot = self.slots.entry(spec.id()).or_default();
+        if let Some(archive) = &self.archive {
+            slot.logs.0.lock().unwrap().sink =
+                Some(archive.sink(&spec.root, &spec.service.dir, &spec.service.name));
+        }
+        slot.update();
+        if op == "stop" {
+            return slot.stop();
+        }
+        let web = spec.service.dir == "@web";
+        let task = match op {
+            "start" | "restart" if slot.proc.is_none() || op == "restart" => {
+                if crate::runtime::should_build(&spec) {
+                    slot.logs
+                        .add("system", "智能编译 · 缺少运行产物或源码、构建配置有更新");
+                    Task::Build
+                } else {
+                    Task::Run
+                }
+            }
+            "start" => Task::Run,
+            "build" if !web && spec.service.manual.is_none() => Task::Build,
+            "install" if web => Task::Install,
+            _ => return Err("该项目不支持此操作".into()),
+        };
+        if let Some(p) = &slot.proc {
+            if p.task == Task::Install {
+                return Err("正在安装依赖，请等安装完成后再启动".into());
+            }
+            if task == Task::Install {
+                return Err("请先停止前端服务，再安装依赖".into());
+            }
+        }
+        if slot.proc.is_some() {
+            if op == "start" {
+                return Ok(());
+            }
+            slot.stop()?
+        }
+        slot.retry = None;
+        slot.attempts = 0;
+        let result = slot.start(spec, task);
+        if let Err(e) = &result {
+            slot.fail(e)
+        }
+        result
+    }
+    pub fn group(
+        &mut self,
+        specs: Vec<Spec>,
+        group: &crate::scan::Group,
+        op: &str,
+    ) -> Result<(), String> {
+        if self.closing || specs.is_empty() || !matches!(op, "start" | "restart" | "stop") {
+            return Err("组合不可用".into());
+        }
+        let ids: Vec<_> = specs.iter().map(Spec::id).collect();
+        let mut deps = group.depends.clone();
+        if op == "stop" {
+            for list in deps.values_mut() {
+                list.retain(|d| ids.contains(d));
+            }
+        }
+        let order = schedule(&ids, &deps)?;
+        if op != "stop" {
+            let mut ports = HashMap::new();
+            for (i, spec) in specs.iter().enumerate() {
+                if self
+                    .slots
+                    .get(&ids[i])
+                    .is_some_and(|s| s.state.phase == "installing")
+                {
+                    return Err(format!("{} 正在安装依赖", spec.service.name));
+                }
+                if op == "start" && self.waiting.contains_key(&ids[i]) {
+                    return Err(format!("{} 已在等待依赖", spec.service.name));
+                }
+                let s = &spec.service;
+                for port in [s.port, s.extra]
+                    .into_iter()
+                    .flatten()
+                    .chain(s.ports.values().copied())
+                {
+                    if let Some(j) = ports.insert(port, i) {
+                        if i != j {
+                            return Err(format!(
+                                "端口 {port} 冲突，{} 和 {}",
+                                specs[j].service.name, s.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let mut errors = vec![];
+        if op != "start" {
+            for &i in order.iter().rev() {
+                if let Err(e) = self.action(specs[i].clone(), "stop") {
+                    errors.push(e)
+                }
+            }
+            if !errors.is_empty() {
+                return Err(errors.join("；"));
+            }
+            if op == "stop" {
+                return Ok(());
+            }
+        }
+        for i in order {
+            let spec = specs[i].clone();
+            let id = ids[i].clone();
+            let slot = self.slots.entry(id.clone()).or_default();
+            slot.update();
+            if slot.proc.is_some() || slot.retry.is_some() {
+                continue;
+            }
+            let needs = group.depends.get(&id).cloned().unwrap_or_default();
+            if needs.is_empty() {
+                if let Err(e) = self.action(spec.clone(), "start") {
+                    let slot = self.slots.get_mut(&id).unwrap();
+                    if slot.state.phase != "failed" {
+                        slot.fail(&e)
+                    }
+                    errors.push(format!("{} · {e}", spec.service.name));
+                }
+            } else {
+                let seconds = group
+                    .timeouts
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(180)
+                    .clamp(1, 3600);
+                if let Some(archive) = &self.archive {
+                    slot.logs.0.lock().unwrap().sink =
+                        Some(archive.sink(&spec.root, &spec.service.dir, &spec.service.name));
+                }
+                slot.logs.add(
+                    "system",
+                    &format!("等待 {} 个依赖就绪，超时 {seconds} 秒", needs.len()),
+                );
+                slot.state = Status {
+                    phase: "waiting".into(),
+                    ..Default::default()
+                };
+                self.waiting.insert(
+                    id,
+                    Waiting {
+                        spec,
+                        needs,
+                        deadline: Instant::now() + Duration::from_secs(seconds),
+                    },
+                );
+            }
+        }
+        self.advance();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        }
+    }
+    fn advance(&mut self) {
+        for id in self.waiting.keys().cloned().collect::<Vec<_>>() {
+            let w = &self.waiting[&id];
+            let mut ready = true;
+            let mut error = None;
+            for dep in &w.needs {
+                match self.slots.get(dep).map(|s| s.state.phase.as_str()) {
+                    Some("running") => (),
+                    Some(
+                        "starting" | "building" | "retrying" | "waiting" | "active" | "unconfirmed",
+                    ) => ready = false,
+                    _ => {
+                        error = Some(format!("依赖已停止或失败，未启动此服务 · {dep}"));
+                        break;
+                    }
+                }
+            }
+            if !ready && error.is_none() {
+                if Instant::now() < w.deadline {
+                    continue;
+                }
+                error = Some(
+                    "等待依赖超时，未启动此服务。请检查上游日志和启动成功关键词。".to_string(),
+                );
+            }
+            let task = self.waiting.remove(&id).unwrap();
+            if let Some(e) = error {
+                self.slots.get_mut(&id).unwrap().fail(&e);
+            } else if let Err(e) = self.action(task.spec, "start") {
+                let slot = self.slots.get_mut(&id).unwrap();
+                if slot.state.phase != "failed" {
+                    slot.fail(&e)
+                }
+            }
+        }
+    }
+    pub fn tick(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.update()
+        }
+        let mut jobs = vec![];
+        for slot in self.slots.values_mut() {
+            if slot
+                .retry
+                .as_ref()
+                .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+            {
+                jobs.push((slot.retry.take().unwrap().1, slot.attempts));
+            }
+        }
+        for (spec, count) in jobs {
+            let id = spec.id();
+            let result = self.action(spec, "start");
+            if let Some(slot) = self.slots.get_mut(&id) {
+                slot.attempts = count;
+                if let Err(e) = result {
+                    if slot.state.phase != "failed" {
+                        slot.fail(&e)
+                    }
+                }
+            }
+        }
+        self.advance();
+    }
+    pub fn merged_logs(&self, ids: &[String], after: u64) -> Vec<(String, Line)> {
+        // Take a high-water mark before reading individual buffers. New writes belong to the next poll.
+        let until = LOG_SEQ.load(Ordering::SeqCst);
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(slot) = self.slots.get(id) {
+                let buf = slot.logs.0.lock().unwrap();
+                out.extend(
+                    buf.lines
+                        .iter()
+                        .rev()
+                        .take_while(|l| l.seq > after)
+                        .filter(|l| l.seq <= until)
+                        .map(|l| (id.clone(), l.clone())),
+                );
+                if out.len() > 1200 {
+                    out.sort_unstable_by_key(|(_, l)| std::cmp::Reverse(l.seq));
+                    out.truncate(1200)
+                }
+            }
+        }
+        out.sort_unstable_by_key(|(_, l)| l.seq);
+        out
+    }
+    pub fn snapshot(&self, id: String, after: u64) -> (HashMap<String, Status>, Vec<Line>) {
+        let lines = self
+            .slots
+            .get(&id)
+            .map(|s| {
+                s.logs
+                    .0
+                    .lock()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .filter(|x| x.seq > after)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        (
+            self.slots
+                .iter()
+                .map(|(k, s)| {
+                    let mut st = s.state.clone();
+                    st.hint = s.logs.0.lock().unwrap().hint.clone();
+                    (k.clone(), st)
+                })
+                .collect(),
+            lines,
+        )
+    }
+    pub fn shutdown(&mut self) {
+        self.closing = true;
+        self.waiting.clear();
+        for s in self.slots.values_mut() {
+            let _ = s.stop();
+        }
+        self.archive.take();
+    }
+}
+impl Drop for Manager {
+    fn drop(&mut self) {
+        self.shutdown()
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use std::{env, fs};
+
+    #[test]
+    fn dependency_order() {
+        let ids = vec!["front".to_owned(), "api".to_owned(), "auth".to_owned()];
+        let mut deps = HashMap::from([
+            (
+                "front".to_owned(),
+                vec!["api".to_owned(), "auth".to_owned()],
+            ),
+            ("api".to_owned(), vec!["auth".to_owned()]),
+        ]);
+        assert_eq!(schedule(&ids, &deps).unwrap(), vec![2, 1, 0]);
+        deps.insert("auth".to_owned(), vec!["front".to_owned()]);
+        assert!(schedule(&ids, &deps).is_err());
+        deps.insert("auth".to_owned(), vec!["missing".to_owned()]);
+        assert!(schedule(&ids, &deps).is_err());
+    }
+    #[test]
+    fn merged_output_is_incremental() {
+        let mut m = Manager::default();
+        let ids = vec!["a|@web".to_owned(), "b|@web".to_owned()];
+        for i in [1, 0, 1] {
+            m.slots
+                .entry(ids[i].clone())
+                .or_default()
+                .logs
+                .add("out", "same");
+        }
+        let lines = m.merged_logs(&ids, 0);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].0, ids[1]);
+        assert_eq!(lines[1].0, ids[0]);
+        assert_eq!(m.merged_logs(&ids, lines[1].1.seq).len(), 1);
+    }
+    #[test]
+    #[ignore = "requires the local Maven samples and H2 test driver"]
+    fn maven_samples() {
+        let project = crate::scan::scan(env::var("DP_MAVEN_SAMPLE").unwrap()).unwrap();
+        assert!(Path::new(&env::var("DP_H2").unwrap()).is_file());
+        assert_eq!(project.services.len(), 2);
+        for service in project.services {
+            let name = service.name.clone();
+            assert!(matches!(name.as_str(), "sample-basic" | "sample-extension"));
+            let args = vec![
+                "-Dserver.address=127.0.0.1".into(),
+                "-Dserver.port=0".into(),
+                "-Dspring.sql.init.mode=never".into(),
+                "-Dspring.datasource.driver-class-name=org.h2.Driver".into(),
+                "-Dspring.datasource.url=jdbc:h2:mem:dp;MODE=MySQL".into(),
+                "-Dspring.datasource.username=sa".into(),
+                "-Dspring.datasource.password=".into(),
+            ];
+            let spec = Spec {
+                root: project.root.clone(),
+                service,
+                jdk: project.jdk.clone(),
+                args,
+            };
+            let mut manager = Manager::default();
+            manager.action(spec.clone(), "build").unwrap();
+            let start = Instant::now();
+            loop {
+                manager.tick();
+                let (states, lines) = manager.snapshot(spec.id(), 0);
+                let phase = &states[&spec.id()].phase;
+                if phase == "running" {
+                    break;
+                }
+                if matches!(phase.as_str(), "failed" | "stopped") || start.elapsed().as_secs() > 80
+                {
+                    for l in lines
+                        .iter()
+                        .filter(|l| {
+                            l.text.contains("[ERROR]")
+                                || l.text.contains("Caused by:")
+                                || l.kind == "system"
+                        })
+                        .take(10)
+                    {
+                        println!("{}", l.text);
+                    }
+                    panic!("{name}: {phase}");
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            manager.action(spec.clone(), "stop").unwrap();
+            println!("{name} built, started with H2, stopped");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed runtimes"]
+    fn launch_examples() {
+        let root = env::temp_dir().join(format!("dp language fixtures {}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let cases = [
+            ("Go","main.go","package main\nimport (\"fmt\"; \"time\")\nfunc main() {fmt.Println(\"FIXTURE_READY\");time.Sleep(60*time.Second)}"),
+            ("Python","app.py","import time\nprint('FIXTURE_READY')\ntime.sleep(60)"),
+            ("Java","Demo.java","class Demo {public static void main(String[] args)throws Exception{System.out.println(\"FIXTURE_READY\");Thread.sleep(60000);}}"),
+            ("Rust","src/main.rs","fn main() { println!(\"FIXTURE_READY\");std::thread::sleep(std::time::Duration::from_secs(60));}"),
+            ("PHP","main.php","<?php echo \"FIXTURE_READY\\n\";sleep(60);")
+        ];
+        for (kind, file, code) in cases {
+            if !env::var("DP_RUNTIMES")
+                .unwrap_or_default()
+                .split(',')
+                .any(|s| s == kind)
+            {
+                continue;
+            }
+            let path = root.join(kind);
+            fs::create_dir_all(path.join(file).parent().unwrap()).unwrap();
+            fs::write(path.join(file), code).unwrap();
+            if kind == "Rust" {
+                fs::write(
+                    path.join("Cargo.toml"),
+                    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n[workspace]",
+                )
+                .unwrap();
+            }
+            let project = crate::scan::scan(path.to_string_lossy().into_owned()).unwrap();
+            let mut service = project
+                .services
+                .into_iter()
+                .find(|s| s.kind == kind)
+                .unwrap();
+            service.manual.as_mut().unwrap().ready = "FIXTURE_READY".into();
+            let spec = Spec {
+                root: project.root,
+                service,
+                jdk: String::new(),
+                args: vec![],
+            };
+            let mut m = Manager::default();
+            m.action(spec.clone(), "start").unwrap();
+            let start = Instant::now();
+            loop {
+                m.tick();
+                let (states, logs) = m.snapshot(spec.id(), 0);
+                let phase = &states[&spec.id()].phase;
+                if phase == "running" {
+                    break;
+                }
+                assert!(
+                    !matches!(phase.as_str(), "failed" | "stopped")
+                        && start.elapsed().as_secs() < 60,
+                    "{kind} {:?}",
+                    logs.iter().map(|l| &l.text).collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+            m.action(spec.clone(), "stop").unwrap();
+            assert_eq!(m.snapshot(spec.id(), 0).0[&spec.id()].phase, "stopped");
+            println!("{kind} ready and stopped");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

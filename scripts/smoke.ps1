@@ -1,0 +1,83 @@
+# Run from the repository root with pwsh -File scripts/smoke.ps1
+$ErrorActionPreference = 'Stop'
+$gradle = Get-ChildItem "$HOME\.gradle\wrapper\dists\gradle-8.7-bin\*\gradle-8.7\bin\gradle.bat" | Select-Object -First 1
+if (!$gradle) { $gradle = Get-Item (Get-Command gradle.bat).Source }
+$base = Join-Path (Get-Location) ('src-tauri\target\smoke ' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $base | Out-Null
+$env:DP_TEST_ROOT = $base
+$env:npm_config_audit='false'
+$env:npm_config_offline='true'
+$env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $base 'profile'
+foreach ($port in 47831,47832,47833,47834) {
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$port)
+    try { $listener.Start() } finally { $listener.Stop() }
+}
+Push-Location $base
+try {
+    "include 'alpha','beta'" | Set-Content -Encoding ascii settings.gradle
+    ('@call "' + $gradle.FullName + '" --offline --no-daemon %*') | Set-Content -Encoding ascii gradlew.bat
+    @"
+subprojects {
+    apply plugin: 'java'
+    tasks.register('bootJar', Jar) {
+        from sourceSets.main.output
+        archiveFileName = 'app.jar'
+        manifest { attributes('Main-Class': 'DemoApplication') }
+    }
+}
+"@ | Set-Content -Encoding ascii build.gradle
+    foreach ($name in 'alpha','beta') {
+        New-Item -Type Directory "$name\src\main\java" | Out-Null
+        @"
+import java.net.*;
+@interface SpringBootApplication {}
+@SpringBootApplication
+public class DemoApplication {
+    public static void main(String[] args) throws Exception {
+        try(ServerSocket server = new ServerSocket(Integer.getInteger("dp.port"),2,InetAddress.getByName("127.0.0.1"))){
+            System.out.println("Starting DemoApplication");
+            System.out.println("ENV_" + System.getenv("DP_ENV"));
+            Thread.sleep(1650);
+            System.out.println("INFO DemoApplication -Started DemoApplication in 1.65 seconds (process running for 1.8)");
+            System.out.println("DEV_PILOT_OK " + ProcessHandle.current().pid());
+            System.err.println("STDERR_OK");
+            while(true){System.out.println("heartbeat");Thread.sleep(1000);}
+        }
+    }
+}
+"@ | Set-Content -Encoding ascii "$name\src\main\java\DemoApplication.java"
+    }
+    New-Item -Type Directory web | Out-Null
+    New-Item -Type Directory 'custom service' | Out-Null
+    'console.log(process.argv[2]);setTimeout(()=>console.log("CUSTOM_READY"),1250);setInterval(()=>{},1000)' | Set-Content -Encoding ascii 'custom service/local server.js'
+    '{"name":"local-web","scripts":{"dev":"node server.js"}}' | Set-Content -Encoding ascii web/package.json
+    @'
+console.log('\x1b[2K\x1b[1A\x1b[G[8%] setup')
+console.log('\x1b[2K\x1b[G[51%] building')
+console.log('LONG_LINE_'+'x'.repeat(1024))
+require('http').createServer((q,s)=>s.end('ok')).listen(47833,'127.0.0.1',()=>{
+  setTimeout(()=>console.log('ERROR  Failed to compile with 2 errors'),1400)
+  setTimeout(()=>console.log('  App running at:\nWEB_READY'),3100)
+})
+'@ | Set-Content -Encoding ascii web/server.js
+    .\gradlew.bat :alpha:bootJar :beta:bootJar
+    if($LASTEXITCODE) { throw 'Fixture build failed' }
+} finally { Pop-Location }
+npm.cmd run build
+if($LASTEXITCODE) { throw 'UI build failed' }
+cargo run --manifest-path src-tauri/Cargo.toml --release --features smoke
+if($LASTEXITCODE) { throw 'Desktop test failed' }
+$result = Get-Content -Raw (Join-Path $base result.txt)
+$result
+if(!$result.Trim().EndsWith("PASS")) { throw 'Desktop checks did not pass' }
+$javaLogs = Get-ChildItem -Path "$base/override-logs" -Recurse -File -Filter '*.log'
+$webLogs = Get-ChildItem -Path "$base/global-logs" -Recurse -File -Filter '*.log'
+if (!($javaLogs | Select-String -SimpleMatch 'DEV_PILOT_OK') -or !($webLogs | Select-String -SimpleMatch 'WEB_READY')) {throw 'Missing log files'}
+if (($webLogs | Select-String -SimpleMatch 'DEV_PILOT_OK') -or ($javaLogs | Select-String -SimpleMatch 'WEB_READY')) {throw 'Wrong log destination'}
+Write-Output 'Global and per-project disk logs verified'
+foreach ($port in 47831,47832,47833,47834) {
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$port)
+    try { $listener.Start(); Write-Output "Released $port" } finally { $listener.Stop() }
+}
+cargo build --manifest-path src-tauri/Cargo.toml --release
+

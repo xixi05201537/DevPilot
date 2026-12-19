@@ -1,0 +1,1464 @@
+<script setup lang="ts">
+import { ref, computed, watch, onMounted, nextTick } from 'vue'
+import MergedLogs from './MergedLogs.vue'
+import { utility,launchService,defaults,type Profile,type Policy,type Stats } from './runtime'
+import { chooseTheme,themes,setColor,channels } from './theme'
+import Hub from './Hub.vue'
+import Preferences from './Preferences.vue'
+import ProjectPicker from './ProjectPicker.vue'
+import { importedGroups, effectiveImports, memberIds, qualify, runGroup, cyclic, type Source, type GroupData } from './groups'
+import StatusFilter from './StatusFilter.vue'
+import { labels, phaseHint, summary } from './status'
+import { sortable, reorder } from './sort'
+import { workbench } from './workbench'
+import { listen } from '@tauri-apps/api/event'
+import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+
+type Service = {
+  policy?:Policy
+  dir: string
+  name: string
+  module: string
+  kind: string
+  class: string
+  port: number | null
+  extra: number | null
+  ports?: Record<string, number>
+  profile: string
+  heap: number | null
+  jar: string | null
+  args?: string
+  manual?: { command: string; ready: string; mcp: boolean }
+}
+type Project = GroupData & {
+  profileConfig?:Profile
+  root: string
+  name: string
+  jdk: string
+  services: Service[]
+  sorted?: boolean
+}
+type Status = Stats & {
+  phase: string
+  pid: number | null
+  seconds: number
+  memory: number | null
+  cpu: number | null
+}
+type Line = { seq: number; time: string; kind: string; text: string }
+const load = (key: string) => localStorage.getItem(key) || ''
+const hub=ref('')
+const prefs=ref<InstanceType<typeof Preferences>>()
+const stars=ref<string[]>(JSON.parse(load('stars')||'[]'))
+const recent=ref<string[]>(JSON.parse(load('recent')||'[]'))
+const trend=ref<number[][]>([])
+const reports=ref<Record<string,string>>({})
+const git=ref('')
+function star(id:string){stars.value=stars.value.includes(id)?stars.value.filter(x=>x!==id):[id,...stars.value];localStorage.stars=JSON.stringify(stars.value)}
+function remember(id:string){if(!id)return;recent.value=[id,...recent.value.filter(x=>x!==id)].slice(0,24);localStorage.recent=JSON.stringify(recent.value)}
+const projects = ref<Project[]>(JSON.parse(load('projects') || '[]'))
+function defaultOrder(p: Project) {
+  if (p.name !== 'sa-server' || p.sorted) return
+  const rank = (s: Service) => s.name === 'sa-gateway' ? 0 : s.name === 'sa-admin' ? 1 : 2
+  p.services.sort((a,b) => rank(a) - rank(b))
+  p.sorted = true
+}
+projects.value.forEach(defaultOrder)
+if (projects.value.length) localStorage.setItem('projects', JSON.stringify(projects.value))
+const root = ref(load('root') || projects.value[0]?.root || '')
+const project = computed(() => projects.value.find((p) => p.root === root.value))
+const list = computed(() => project.value?.services || [])
+const imported = computed(() => project.value ? importedGroups(project.value) : [])
+const removedGroups = computed(() => imported.value.filter(g => !g.group))
+const groups = computed(() => [
+  ...imported.value.flatMap(({key,group,original}) => group ? [{key,group,original, index:-1}] : []),
+  ...(project.value?.custom || []).map((group,index) => ({key:'',group,original:null,index})),
+])
+const current = ref(load('current')),
+  selected = computed(() => list.value.find((s) => s.dir === current.value) || list.value[0])
+const batchTab = ref<'services' | 'groups'>('services'),
+  batch = ref(false),
+  checked = ref<string[]>([])
+const expanded = ref<string[]>(JSON.parse(load('expandedProjects') || JSON.stringify([root.value])))
+const hidden = ref<Record<string,string[]>>(JSON.parse(load('collapsedModules') || '{}'))
+watch(expanded, value => localStorage.setItem('expandedProjects', JSON.stringify(value)), {deep:true})
+watch(hidden, value => localStorage.setItem('collapsedModules', JSON.stringify(value)), {deep:true})
+function toggleProject(id: string) {
+  expanded.value = expanded.value.includes(id) ? expanded.value.filter(x => x !== id) : [...expanded.value,id]
+}
+const search = ref(''),
+  filter = ref(''),
+  logFilter = ref(''),
+  errorsOnly = ref(false),
+  paused = ref(false),
+  max = ref(false),
+  follow = ref(true)
+const pending = ref(false),
+  running = ref(false),
+  drag = ref(false),
+  problem = ref(''),
+  notice = ref(''),
+  modal = ref(''),
+  path = ref(''),
+  preview = ref<Project>()
+const config = ref<Service>(),
+  javaHome = ref(''),
+  groupName = ref('')
+const logs = ref<Line[]>([]),
+  output = ref<HTMLElement>(),
+  states = ref<Record<string, Status>>({})
+const history = ref<{ memory: number[]; cpu: number[] }>({ memory: [], cpu: [] })
+const key = (s: Service) => root.value + '|' + s.dir
+const activeId = computed(() => (selected.value ? key(selected.value) : ''))
+const state = (s: Service): Status =>
+  states.value[key(s)] || { phase: 'stopped', pid: null, seconds: 0, memory: null, cpu: null }
+const live = (s: Service) => !!state(s).pid || ['waiting','retrying'].includes(state(s).phase)
+const label = (s: Service) => labels[state(s).phase]
+const serviceState = (p: Project,s:Service) => states.value[p.root + '|' + s.dir]
+const treePhase = (p: Project,s:Service) => serviceState(p,s)?.phase || 'stopped'
+const searched = computed(() => {
+  const q=search.value.trim().toLowerCase()
+  return new Map(projects.value.map(p => [p.root, p.services.filter(s => {
+    return !q || [p.name,s.name,s.module,s.class,s.port,s.extra,s.manual?.command,...Object.entries(s.ports || {}).flat()].join(' ').toLowerCase().includes(q)
+  })]))
+})
+const visible = computed(() => new Map(projects.value.map(p=>[p.root,(searched.value.get(p.root)||[]).filter(s=>{
+  const st=serviceState(p,s)
+  return !filter.value || (filter.value==='idle' ? !st?.pid : filter.value==='live' ? !!st?.pid : treePhase(p,s)===filter.value)
+})])))
+function filterCounts(items:Project[]) {
+  const counts:Record<string,number>={'':0}
+  for(const p of items) for(const s of searched.value.get(p.root) || []) {
+    for(const k of ['',serviceState(p,s)?.pid?'live':'idle',treePhase(p,s)]) counts[k]=(counts[k]||0)+1
+  }
+  return counts
+}
+const allCounts=computed(()=>filterCounts(projects.value))
+const projectCounts=computed(()=>filterCounts(project.value ? [project.value] : []))
+const flat = ref(load('serviceView') === 'flat')
+const wrap = ref(load('logWrap') !== 'off')
+const viewMenu = ref(false)
+function view(mode: boolean) {
+  flat.value = mode
+  localStorage.setItem('serviceView', mode ? 'flat' : 'folders')
+  viewMenu.value = false
+}
+async function toggleWrap() {
+  wrap.value = !wrap.value
+  localStorage.setItem('logWrap', wrap.value ? 'on' : 'off')
+  await nextTick()
+  if (output.value) output.value.scrollLeft = 0
+  if (follow.value) await bottom()
+}
+const tree = computed(() => projects.value.map(p => {
+  const entries=[...(visible.value.get(p.root) || [])].sort((a,b)=>Number(stars.value.includes(p.root+'|'+b.dir))-Number(stars.value.includes(p.root+'|'+a.dir)))
+  const groups=new Map<string,Service[]>()
+  for(const s of entries){const g=flat.value ? '' : s.module; if(!groups.has(g)) groups.set(g,[]);groups.get(g)!.push(s)}
+  return {p, entries, branches:Array.from(groups.entries())}
+}))
+// Both views consume the same branch order. Folding a branch never hides its rows in batch mode.
+const shown = computed(() => tree.value.find(x => x.p.root === root.value)?.branches.flatMap(([,items]) => items) || [])
+const chosen = computed(() => list.value.filter((s) => checked.value.includes(s.dir)))
+const catalog = computed(()=>new Map(projects.value.flatMap(p=>p.services.map(s=>{
+  const id=p.root+'|'+s.dir
+  return [id,{p,s,id,title:p.name+' / '+s.name}] as const
+}))))
+const merged = ref<{title:string;sources:Source[]}>()
+function mergeSelection() {
+  merged.value={title:project.value!.name,sources:chosen.value.map(s=>({id:key(s),title:project.value!.name+' / '+s.name}))}
+}
+const groupRows = computed(() => groups.value.map(entry => {
+  const ids = memberIds(entry.group,root.value)
+  const items = ids.flatMap(id=>{
+    const member=catalog.value.get(id)
+    if (!member) return []
+    const {p,s}=member
+    const alias=entry.group.aliases?.[id]
+    const st=states.value[id]
+    return [{...member,title:p.name+' / '+(alias||s.name),phase:st?.phase||'stopped',busy:!!st?.pid||st?.phase==='waiting'||st?.phase==='retrying'}]
+  })
+  return { entry, name:entry.group.name, items, custom:!entry.key, missing:ids.length-items.length,
+    cross:items.some(i=>i.p.root!==root.value),
+    ready:items.filter(i=>i.phase==='running').length }
+}))
+async function controlGroup(g:(typeof groupRows.value)[number],op:string) {
+  if(running.value || (op!=='stop' && g.missing)) return
+  running.value=true
+  try {
+    await runGroup(g.entry.group,op,g.items)
+    if(op!=='stop')g.items.forEach(i=>remember(i.id))
+    await poll()
+  } catch(e) {notify(String(e))}
+  finally {running.value=false}
+}
+const groupSearch = ref('')
+const matchedGroups = computed(() => {
+  const query = groupSearch.value.trim().toLowerCase()
+  return groupRows.value.filter(g => [g.name,...g.items.map(i => i.title+' '+i.s.name)].some(t => t.toLowerCase().includes(query)))
+})
+const status = computed(() => (selected.value ? state(selected.value) : undefined))
+const details = computed(() => {
+  const s=selected.value
+  if(!s) return []
+  const rows: [string,string | number][] = [
+    [s.manual || s.dir === '@web' ? '启动命令' : '启动类', s.manual?.command || (s.dir === '@web' ? s.kind + ' run ' + s.class : s.class)],
+    ['进程 ID',status.value?.pid || '—']
+  ]
+  if(s.port)rows.push(['HTTP 端口',s.port])
+  if(s.extra)rows.push(['XXL-JOB 端口',s.extra])
+  for(const [name,port] of Object.entries(s.ports || {})) if(port)rows.push([name + ' 端口',port])
+  if(s.manual) rows.push(['启动成功关键词',s.manual.ready || '自动识别'],['工作目录',root.value])
+  return rows
+})
+const info = computed(() =>
+  logs.value.slice(-workbench.visibleLines).filter(
+    (l) =>
+      (!errorsOnly.value || l.kind === 'err' || /\bERROR\b/i.test(l.text)) &&
+      l.text.toLowerCase().includes(logFilter.value.toLowerCase()),
+  ),
+)
+const duration = (n: number) =>
+  [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60]
+    .map((t) => String(t).padStart(2, '0'))
+    .join(':')
+const phase = (s: Service) => state(s).phase
+const totals = computed(() => summary(list.value.map(phase)))
+const counts = computed(() => {
+  const { ready, pending } = totals.value
+  return ready + ' / ' + list.value.length + ' 个服务运行中' + (pending ? ' · ' + pending + ' 个正在启动' : '')
+})
+const stats = computed(() => [
+  {
+    n: 'Cpu',
+    label: 'CPU 占用',
+    value: status.value?.cpu ?? '—',
+    unit: '%',
+    color: '#079d83',
+    data: history.value.cpu,
+  },
+  {
+    n: 'MemoryStick',
+    label: '进程内存',
+    value: status.value?.memory ?? '—',
+    unit: 'MB',
+    color: '#5473d8',
+    data: history.value.memory,
+  },
+  {
+    n: 'Timer',
+    label: '运行时长',
+    value: status.value?.pid ? duration(status.value.seconds) : '—',
+    unit: '',
+    color: '',
+    data: [],
+  },
+])
+function points(nums: number[]) {
+  const high = Math.max(1, ...nums)
+  return nums.map((n, i) => [(40 - nums.length + i) * 3, 40 - (36 * n) / high].join(',')).join(' ')
+}
+function conflicts(items: Service[]) {
+  const map = new Map<number, string[]>()
+  for (const s of items)
+    for (const [p, t] of [
+      [s.port, 'HTTP'],
+      [s.extra, 'XXL-JOB'],
+      ...Object.entries(s.ports || {}).map(([k,v]) => [v,k] as const),
+    ] as const) {
+      if (p) map.set(p, [...(map.get(p) || []), s.name + ' ' + t])
+    }
+  return [...map]
+    .filter(([, names]) => names.length > 1)
+    .map(([p, names]) => p + ' · ' + names.join(' / '))
+}
+let timer = 0
+function notify(s: string) {
+  notice.value = s
+  clearTimeout(timer)
+  timer = window.setTimeout(() => (notice.value = ''), 6000)
+}
+function persist() {
+  localStorage.setItem('projects', JSON.stringify(projects.value))
+  localStorage.setItem('root', root.value)
+  localStorage.setItem('current', current.value)
+}
+const projectMenu = ref<{ p: Project; left: number; top: number }>()
+const menuBox = ref<HTMLDivElement>()
+const cancelRemove = ref<HTMLButtonElement>()
+function showMenu(p: Project, event: MouseEvent) {
+  const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  projectMenu.value = {p, left:Math.max(8, bounds.right - 170), top:Math.min(bounds.bottom + 5, innerHeight - 144)}
+  nextTick(() => menuBox.value?.querySelector('button')?.focus())
+}
+function showBatch(tab: 'services' | 'groups', p?:Project) {
+  projectMenu.value = undefined
+  if (p && p.root !== root.value) switchProject(p.root)
+  max.value = false
+  batchTab.value = tab
+  batch.value = true
+}
+function confirmRemoval(p: Project) {
+  projectMenu.value = undefined
+  dialog('remove')
+  removal.value = p
+  nextTick(() => cancelRemove.value?.focus())
+}
+const removal = ref<Project>()
+const busyServices = computed(() => {
+  const p = removal.value
+  return p?.services.filter(s => {
+    const state = serviceState(p, s)
+    return state?.pid || ['retrying','waiting','building', 'installing', 'starting'].includes(state?.phase)
+  }) || []
+})
+async function removeProject() {
+  const p = removal.value
+  if (!p || pending.value || running.value) return
+  pending.value = true
+  problem.value = ''
+  try {
+    // Recheck the process list in case the mini window or MCP started a service.
+    const [latest] = await invoke<[Record<string, Status>, Line[]]>('snapshot', {id:'', after:0})
+    states.value = latest
+    if (busyServices.value.length || modal.value !== 'remove') return
+    projects.value = projects.value.filter(item => item.root !== p.root)
+    expanded.value = expanded.value.filter(id => id !== p.root)
+    delete hidden.value[p.root]
+    if (root.value === p.root) {
+      root.value = projects.value[0]?.root || ''
+      current.value = list.value[0]?.dir || ''
+      batchTab.value = 'services'
+      batch.value = false
+      checked.value = []
+      filter.value = search.value = ''
+    }
+    persist()
+    dialog()
+    notify('已从列表移除 ' + p.name + '，项目文件和日志已保留')
+  } catch (e) {
+    problem.value = String(e)
+  } finally {
+    pending.value = false
+  }
+}
+function sortProject(e: PointerEvent) {
+  sortable(e, 'projects', (a,b,after) => {
+    reorder(projects.value, p => p.root, a,b,after)
+    persist()
+  })
+}
+function sortService(e: PointerEvent, p: Project, scope: string) {
+  sortable(e, p.root + '|' + scope, (a,b,after) => {
+    if (flat.value) reorder(p.services, s => s.dir, a, b, after)
+    else {
+      // Preserve the module's slots so moving its first service can't reorder other folders.
+      const members = p.services.filter(s => s.module === scope)
+      reorder(members, s => s.dir, a, b, after)
+      let index = 0
+      p.services = p.services.map(s => s.module === scope ? members[index++] : s)
+    }
+    p.sorted = true
+    persist()
+  })
+}
+async function chooseDirectory(scan: boolean) {
+  if (pending.value) return
+  let selected: string | null = null
+  pending.value = true
+  try { selected = await invoke<string | null>('choose_folder') }
+  catch(e) { problem.value = String(e) }
+  finally { pending.value = false }
+  if (selected && scan) await inspect(selected)
+  else if (selected) path.value = selected
+}
+function switchBatchProject(id:string) {
+  const tab = batchTab.value
+  switchProject(id)
+  showBatch(tab)
+}
+function switchProject(id: string, keepFilter = false) {
+  if(!expanded.value.includes(id)) expanded.value.push(id)
+  root.value = id
+  current.value = list.value.find((s) => s.name === 'sa-admin')?.dir || list.value[0]?.dir || ''
+  batchTab.value = 'services'
+  checked.value = []
+  batch.value = false
+  if(!keepFilter){search.value = '';filter.value = ''}
+  persist()
+}
+function open(s: Service, p?:Project) {
+  if(p && p.root !== root.value) switchProject(p.root,true)
+  current.value = s.dir
+  remember(key(s))
+  batch.value = false
+  max.value = false
+  persist()
+}
+function dialog(name = '') {
+  removal.value = undefined
+  modal.value = name
+  problem.value = ''
+  preview.value = undefined
+  path.value = ''
+  editing.value = undefined
+  groupName.value = ''
+  memberSearch.value = ''
+  members.value = []
+}
+const shellName = /Windows/i.test(navigator.userAgent) ? 'CMD' : 'zsh'
+const manual = ref({ dir: '', name: '', command: '', ready: '', mcp: false })
+function addManual(s?: Service) {
+  const folder = s ? root.value : path.value || preview.value?.root || ''
+  dialog('manual')
+  path.value = folder
+  manual.value = { dir: s?.dir || '', name: s?.name || '', command: s?.manual?.command || '',
+    ready: s?.manual?.ready || '', mcp: s?.manual?.mcp || false }
+}
+async function saveManual(start: boolean) {
+  if (pending.value) return
+  pending.value = true
+  problem.value = ''
+  try {
+    const folder = await invoke<string>('working_directory', { path: path.value })
+    if (modal.value !== 'manual') return
+    const { dir, name, command, ready, mcp } = manual.value
+    if (!name.trim() || !command.trim()) throw Error('请填写名称和启动命令')
+    const old = projects.value.find((p) => p.root === folder)
+    if (old?.services.some((s) => s.dir !== dir && s.name === name.trim()))
+      throw Error('这个工作目录已有同名服务，请换一个名称')
+    const s: Service = {
+      dir: dir || '@manual/' + crypto.randomUUID(), name: name.trim(), module: '手动添加',
+      kind: '自定义', class: shellName, port: null, extra: null, profile: '', heap: null,
+      jar: null, manual: { command: command.trim(), ready: ready.trim(), mcp },
+    }
+    if (dir) {
+      const entry = old?.services.find((item) => item.dir === dir)
+      if (!old || !entry?.manual) throw Error('未找到原启动配置')
+      if (dir.startsWith('@manual/auto-')) Object.assign(s, { kind: entry.kind, module: entry.module, class: entry.class, port: entry.manual.command === s.manual?.command ? entry.port : null })
+      if (old.services.length === 1 && old.name === entry.name) old.name = s.name
+      Object.assign(entry, s)
+    } else if (old) old.services.push(s)
+    else projects.value.unshift({ root: folder, name: s.name, jdk: '', services: [s], groups: [] })
+    switchProject(folder)
+    hidden.value[folder] = collapsed(folder).filter((g) => g !== s.module)
+    open(s)
+    dialog()
+    if (start) await act('start', [s])
+    else notify(dir ? '配置已保存，下次启动时生效' : '已添加，可点击「启动」运行')
+  } catch (e) {
+    problem.value = String(e)
+  } finally {
+    pending.value = false
+  }
+}
+async function inspect(p: string) {
+  if (pending.value || running.value) return
+  dialog('import')
+  path.value = p
+  pending.value = true
+  try {
+    const found = await invoke<Project>('inspect', { path: p })
+    const old = projects.value.find((x) => x.root === found.root)
+    if (old) {
+      for (const s of old.services.filter((item) => item.manual)) {
+        const index = found.services.findIndex((item) => item.dir === s.dir)
+        if (index >= 0) found.services[index] = s
+        else found.services.push(s)
+      }
+      if (
+        old.services.some(
+          (s) =>
+            (states.value[old.root + '|' + s.dir]?.pid || ['waiting','retrying'].includes(states.value[old.root + '|' + s.dir]?.phase)) && !found.services.some((t) => t.dir === s.dir),
+        )
+      )
+        throw Error('请先停止已移除的服务，再重新扫描')
+      // Keep unresolved members visible so that a rescan never silently drops a dependency.
+      found.custom = old.custom
+      found.groupOverrides = old.groupOverrides
+      found.profileConfig=old.profileConfig
+      found.jdk = old.jdk
+      const positions = new Map(old.services.map((s,i) => [s.dir,i]))
+      found.services.sort((a,b) => (positions.get(a.dir) ?? Infinity) - (positions.get(b.dir) ?? Infinity))
+      found.sorted = true
+      for (const s of found.services) {
+        const prev = old.services.find((t) => t.dir === s.dir)
+        if(prev?.policy)s.policy=prev.policy
+        if (prev?.args !== undefined)
+          Object.assign(s, { args: prev.args, profile: prev.profile, heap: prev.heap })
+      }
+    }
+    defaultOrder(found)
+    preview.value = found
+  } catch (e) {
+    problem.value = String(e)
+  } finally {
+    pending.value = false
+  }
+}
+function accept() {
+  const p = preview.value!
+  const index = projects.value.findIndex(o => o.root === p.root)
+  if (index < 0) projects.value.unshift(p)
+  else projects.value.splice(index, 1, p)
+  switchProject(p.root)
+  dialog()
+}
+function configure(s: Service) {
+  if (s.manual) return addManual(s)
+  config.value = { ...s, args: s.args || '' }
+  javaHome.value = project.value!.jdk
+  dialog('config')
+}
+function save() {
+  if (!config.value || !project.value) return
+  Object.assign(selected.value, config.value)
+  project.value.jdk = javaHome.value.trim()
+  persist()
+  dialog()
+  notify('已保存，下次启动时生效')
+}
+type GroupEntry = (typeof groups.value)[number]
+const editing = ref<GroupEntry>()
+const members = ref<string[]>([])
+const memberSearch = ref('')
+const groupInput = ref<HTMLInputElement>()
+const memberProject = ref('')
+const selectedMember = ref('')
+const aliases=ref<Record<string,string>>({})
+const depends=ref<Record<string,string[]>>({})
+const timeouts=ref<Record<string,number>>({})
+const memberChoices = computed(() => {
+  const query = memberSearch.value.trim().toLowerCase()
+  return [...catalog.value.values()].filter(({p,s}) => (!memberProject.value || p.root===memberProject.value) &&
+    [p.name,s.name,s.module,s.dir,s.port].join(' ').toLowerCase().includes(query))
+})
+const memberIssue=computed(()=>{
+  if (members.value.some(id=>!catalog.value.has(id))) return '有成员已找不到，请移除或重新导入对应项目。'
+  if (cyclic(members.value,depends.value)) return '存在循环依赖，请取消相互等待的关系。'
+  if (members.value.some(id=>!Number.isInteger(timeouts.value[id]) || timeouts.value[id]<1 || timeouts.value[id]>3600)) return '等待时间须为 1 到 3600 秒的整数。'
+  return ''
+})
+function toggleMember(id:string) {
+  if(members.value.includes(id)) {
+    members.value=members.value.filter(k=>k!==id)
+    for(const k of members.value) depends.value[k]=depends.value[k].filter(x=>x!==id)
+    if(selectedMember.value===id) selectedMember.value=members.value[0]||''
+    delete aliases.value[id]; delete timeouts.value[id]; delete depends.value[id]
+  } else {
+    members.value.push(id)
+    depends.value[id]=[]
+    timeouts.value[id]=180
+    selectedMember.value=id
+  }
+}
+const duplicateName = computed(() => groups.value.some(entry =>
+  entry.group !== editing.value?.group && entry.group.name.trim() === groupName.value.trim()))
+function editGroup(entry?:GroupEntry, initial:string[] = [], focusId='') {
+  dialog('group')
+  editing.value = entry
+  groupName.value = entry?.group.name || ''
+  const g=entry?.group
+  members.value = g ? memberIds(g,root.value) : initial.map(id=>qualify(root.value,id))
+  memberProject.value=root.value
+  selectedMember.value=focusId||members.value[0]||''
+  aliases.value={...g?.aliases}
+  depends.value=Object.fromEntries(members.value.map(id=>[id,[...(g?.depends?.[id]||[])]]))
+  timeouts.value=Object.fromEntries(members.value.map(id=>[id,g?.timeouts?.[id]??180]))
+  nextTick(() => groupInput.value?.focus())
+}
+function saveGroup() {
+  const p = project.value!
+  const name = groupName.value.trim()
+  if (!name || duplicateName.value || !members.value.length || memberIssue.value) return
+  const group = {name, members:[...members.value], aliases:{...aliases.value}, depends:{...depends.value}, timeouts:{...timeouts.value}}
+  const entry = editing.value
+  if (entry?.key) {
+    p.groupOverrides ??= {}
+    p.groupOverrides[entry.key] = group
+  } else if (entry) p.custom!.splice(entry.index,1,group)
+  else (p.custom ??= []).push(group)
+  groupSearch.value = ''
+  persist()
+  dialog()
+  notify('已保存组合「'+name+'」')
+}
+function askDeleteGroup() {
+  modal.value = 'deleteGroup'
+  nextTick(() => cancelRemove.value?.focus())
+}
+function deleteGroup() {
+  const p = project.value!
+  const entry = editing.value!
+  if (entry.key) {
+    p.groupOverrides ??= {}
+    p.groupOverrides[entry.key] = null
+  } else p.custom!.splice(entry.index,1)
+  persist()
+  dialog()
+  notify('已删除组合「'+entry.group.name+'」，服务状态保持不变')
+}
+function restoreGroup(key:string) {
+  const original = imported.value.find(g => g.key === key)?.original
+  if (!original || !project.value?.groupOverrides) return
+  if (groups.value.some(g => g.key!==key && g.group.name===original.name)) {
+    problem.value = '当前已有同名组合，请先为它改名。'
+    return
+  }
+  delete project.value.groupOverrides[key]
+  groupSearch.value = ''
+  persist()
+  dialog()
+  notify('已恢复 VS Code 组合「'+original.name+'」')
+}
+function toggleAll() {
+  const ids = shown.value.map((s) => s.dir)
+  checked.value = ids.every((n) => checked.value.includes(n))
+    ? checked.value.filter((n) => !ids.includes(n))
+    : [...new Set([...checked.value, ...ids])]
+}
+const collapsed=(id:string) => hidden.value[id] || ['admin','data','api']
+function toggle(id:string,g: string) {
+  const items=collapsed(id)
+  hidden.value[id] = items.includes(g) ? items.filter((x) => x !== g) : [...items, g]
+}
+const cursor = ref(0)
+let reading = false
+async function poll() {
+  if (reading) return
+  reading = true
+  const id = activeId.value,
+    after = cursor.value
+  try {
+    const [status, lines] = await invoke<[Record<string, Status>, Line[]]>('snapshot', {
+      id: paused.value || batch.value ? '' : id,
+      after,
+    })
+    observeStates(status)
+    states.value = status
+    if (id === activeId.value && after === cursor.value && !paused.value && lines.length) {
+      cursor.value = lines.at(-1)!.seq
+      const next = logs.value.slice()
+      for (const l of lines) {
+        if (l.kind === 'progress' && next.at(-1)?.kind === 'progress') next.pop()
+        next.push(l)
+      }
+      logs.value = next.slice(-1200)
+      if (follow.value) await bottom()
+    }
+  } catch (e) {
+    notify(String(e))
+  } finally {
+    reading = false
+  }
+}
+async function bottom() {
+  await nextTick()
+  if (output.value) output.value.scrollTop = output.value.scrollHeight
+}
+watch(activeId, () => {
+  cursor.value = 0
+  logs.value = []
+  paused.value = false
+  logFilter.value = ''
+  errorsOnly.value = false
+  follow.value = true
+  max.value = false
+  poll()
+})
+watch(
+  () => status.value?.pid,
+  () => {
+    history.value = { cpu: [], memory: [] }
+  },
+)
+watch(root, () => { groupSearch.value = '' })
+watch(batch, () => {
+  if (!batch.value) bottom()
+})
+async function act(op: string, items: Service[]) {
+  if (running.value || !project.value || !items.length) return
+  const p = project.value
+  const active = items.filter((s) => (op === 'stop' ? live(s) : op === 'start' ? !live(s) : true))
+  if (!active.length) return notify(op === 'start' ? '已有进程，已跳过重复启动' : '没有可停止的进程')
+  if (op !== 'stop' && op !== 'install') {
+    const warnings = conflicts(list.value.filter((s) => live(s) || active.includes(s))).filter((x) =>
+      active.some((s) => x.includes(' ' + s.name + ' ')),
+    )
+    if (warnings.length) return notify('端口配置冲突，请分开启动。' + warnings.join('；'))
+  }
+  running.value = true
+  const failures: string[] = []
+  try {
+    for (const s of active) {
+      try {
+        if (op!=='stop') remember(p.root+'|'+s.dir)
+        await invoke('control', {
+          op,
+          spec: {
+            root: p.root,
+            service: launchService(p,s),
+            jdk: p.jdk,
+            args: (s.args || '')
+              .split('\n')
+              .map((x) => x.trim())
+              .filter(Boolean),
+          },
+        })
+      } catch (e) {
+        failures.push(s.name + ' · ' + String(e))
+      }
+    }
+    await poll()
+    if (failures.length) notify(failures.join('；'))
+  } finally {
+    running.value = false
+  }
+}
+async function detach(){try{await invoke('log_window',{id:activeId.value,title:project.value?.name+' / '+selected.value?.name})}catch(e){notify(String(e))}}
+function changeProfile(mode:string){
+ if(!project.value)return
+ project.value.profileConfig??=defaults();project.value.profileConfig.mode=mode;persist();notify('已切换项目环境，下次启动生效')
+}
+async function quick(op:string){try{await utility(op,{root:root.value,port:selected.value?.port})}catch(e){notify(String(e))}}
+function openById(id:string){const item=catalog.value.get(id);if(item){hub.value='';open(item.s,item.p)}}
+async function updateGit(){const folder=root.value;if(!folder)return;try{const data=await utility<{branch:string;changed:number}>('git',{root:folder});if(folder===root.value)git.value=data?.branch?'⑂ '+data.branch+(data.changed?' · '+data.changed+' 项更改':''):''}catch{if(folder===root.value)git.value=''}}
+watch(root,()=>{git.value='';updateGit()},{immediate:true})
+async function analyze(id:string){
+ if(!id||reports.value[id]==='正在分析…')return
+ reports.value[id]='正在分析…'
+ try{const [,lines]=await invoke<[unknown,Line[]]>('snapshot',{id,after:0});const text=lines.slice(-80).map(l=>l.text).join('\n');reports.value[id]=await utility<string>('analyze',{id:localStorage.localModel||'qwen2.5:7b',text})}catch(e){reports.value[id]=String(e)}
+}
+function observeStates(data:Record<string,Status>){
+ for(const [id,st] of Object.entries(data)){
+ const old=states.value[id]
+ if(st.started && st.started!==old?.started)remember(id)
+ if(st.phase==='failed' && old?.phase!=='failed' && localStorage.autoAI==='true')analyze(id)
+ }
+}
+function restore(data:any){
+ try{
+ const added:Project[]=[]
+ for(const p of data.portable?[]:data.projects||[]){
+ if(!p.root||!p.name||!Array.isArray(p.services)||!p.services.length||!Array.isArray(p.groups)||p.services.some((s:Service)=>!s.name||!s.dir))throw Error('项目配置无效')
+ if(projects.value.some(x=>x.root===p.root)||added.some(x=>x.root===p.root))continue
+ if(p.profileConfig)p.profileConfig.env=defaults().env
+ for(const s of p.services)if(s.manual)s.manual.mcp=false
+ added.push(p)
+ }
+ projects.value.push(...added)
+ if(!project.value&&added.length)switchProject(added[0].root)
+ if(data.theme==='custom' && data.palette){
+  const keys = Object.keys(channels) as (keyof typeof channels)[]
+  if(keys.every(k=>typeof data.palette[k]==='string' && /^#[0-9a-f]{6}$/i.test(data.palette[k]))) {
+   for(const k of keys)setColor(k,data.palette[k])
+  }
+ }else if(Object.hasOwn(themes,data.theme))chooseTheme(data.theme)
+ const w=data.workbench||{}
+ if([450,1000,2000,5000].includes(w.interval))workbench.interval=w.interval
+ if([200,500,800,1200].includes(w.visibleLines))workbench.visibleLines=w.visibleLines
+ for(const k of ['compact','background'] as const)if(typeof w[k]==='boolean')workbench[k]=w[k]
+ stars.value=[...catalog.value.values()].filter(i=>data.portableStars.some((pair:string[])=>pair?.[0]===i.p.name && pair?.[1]===i.s.name)).map(i=>i.id)
+ localStorage.stars=JSON.stringify(stars.value);persist();hub.value='';notify('已应用偏好，新增 '+added.length+' 个项目')
+ }catch(e){notify(String(e))}
+}
+type GroupEdit={request:number;root:string;action:string;group:string;title:string;ids:string[]}
+async function mcpEdit(data:GroupEdit){
+ let error=''
+ try{
+ const p=projects.value.find(p=>p.root===data.root),allowed=prefs.value?.allowed()||[]
+ if(!p||!allowed.includes(p.root)||modal.value)throw Error('项目未授权或正在编辑，请稍后重试')
+ const index=p.custom?.findIndex(g=>g.name===data.group)??-1
+ const old=p.custom?.[index]
+ if(data.action!=='create_group'&&!old)throw Error('未找到此组合')
+ if(data.action!=='delete_group'&&[...effectiveImports(p),...p.custom||[]].some(g=>g.name===data.title && (g!==old||data.action==='create_group')))throw Error('组合名称重复')
+ for(const id of [...data.ids,...(old?memberIds(old,p.root):[])]){
+  const e=catalog.value.get(id);if(!e||!allowed.includes(e.p.root)||(e.s.manual&&!e.s.manual.mcp))throw Error('成员未授权')
+ }
+ const ids=data.ids
+ const group={name:data.title,members:ids,depends:Object.fromEntries(ids.map(id=>[id,(old?.depends?.[id]||[]).filter(d=>ids.includes(d))])),aliases:Object.fromEntries(ids.map(id=>[id,old?.aliases?.[id]||''])),timeouts:Object.fromEntries(ids.map(id=>[id,old?.timeouts?.[id]||180]))}
+ p.custom??=[]
+ if(data.action==='delete_group')p.custom.splice(index,1)
+ else if(data.action==='edit_group')p.custom.splice(index,1,group)
+ else p.custom.push(group)
+ persist();await nextTick();await prefs.value?.synced();notify('MCP 已更新组合 · '+data.title)
+ }catch(e){error=String(e)}
+ await invoke('group_reply',{request:data.request,error})
+}
+onMounted(() => {
+  listen<GroupEdit>('mcp-group-edit',({payload})=>mcpEdit(payload))
+  window.addEventListener('focus',updateGit)
+  listen<string>('archive-error', ({payload}) => notify(payload))
+  listen<[string, string]>('select-service', ({ payload: [projectRoot, dir] }) => {
+    if (!projects.value.some((p) => p.root === projectRoot)) return
+    switchProject(projectRoot)
+    const s = list.value.find((t) => t.dir === dir)
+    if (s) open(s)
+    dialog()
+    poll()
+  })
+  poll()
+  let refresh=0
+  const schedule = () => {
+    clearInterval(refresh)
+    if (document.hidden && workbench.background) return
+    poll()
+    refresh=window.setInterval(poll,workbench.interval)
+  }
+  document.addEventListener('visibilitychange',schedule)
+  watch(() => [workbench.interval,workbench.background],schedule,{immediate:true})
+  setInterval(() => {
+    trend.value=[...trend.value.slice(-59),['cpu','memory'].map(k=>Object.values(states.value).reduce((v,st)=>v+(st[k as 'cpu'|'memory']||0),0))]
+    for (const k of ['memory', 'cpu'] as const) {
+      const n = status.value?.[k]
+      if (n != null) history.value[k] = [...history.value[k].slice(-39), n]
+    }
+  }, 1000)
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !pending.value) {
+      if(hub.value) {hub.value='';return}
+      if(merged.value) { merged.value=undefined; return }
+      projectMenu.value = undefined
+      viewMenu.value = false
+      dialog()
+      max.value = false
+    }
+  })
+  getCurrentWebview()
+    .onDragDropEvent(({ payload }) => {
+      drag.value = payload.type === 'over' || payload.type === 'enter'
+      if (payload.type === 'drop' && payload.paths.length) {
+        if (modal.value === 'manual') {
+          if (!manual.value.dir && !pending.value) path.value = payload.paths[0]
+        } else inspect(payload.paths[0])
+      }
+    })
+    .catch((e) => notify(String(e)))
+})
+</script>
+
+<template>
+  <div class="app" :class="{ busy: running, compact:workbench.compact }" @click="viewMenu = false">
+    <aside :inert="!!modal || !!projectMenu || !!merged || !!hub">
+      <header>
+        <svg width="34" height="34" viewBox="0 0 36 36">
+          <path fill="#39d7ba" d="M2 5h15L32 18 17 31H2l15-13z" />
+          <path fill="#249581" d="M22 5h8l5 4-6 3zM2 5l15 13L2 31l7-13z" /></svg
+        >DevPilot
+      </header>
+      <button :class="{ active: !batch }" @click="batch = false">
+        <Icon n="PanelsTopLeft" />工作台
+      </button>
+      <button
+        :class="{ active: batch }"
+        @click="showBatch('services')"
+      >
+        <Icon n="Boxes" />批量管理<span class="end">{{ list.length }}</span>
+      </button>
+      <button class="tools-entry" @click="hub='overview'"><Icon n="Activity"/>开发工具</button>
+      <div class="caption">
+        项目
+        <div
+          class="view-menu end"
+          @click.stop
+          @focusout="
+            (e) => {
+              if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) viewMenu = false
+            }
+          "
+        >
+          <button
+            title="服务显示方式"
+            :aria-expanded="viewMenu"
+            aria-haspopup="menu"
+            @click="viewMenu = !viewMenu"
+          >
+            <Icon n="Eye" />
+          </button>
+          <div v-if="viewMenu" class="view-options" role="menu">
+            <button role="menuitemradio" :aria-checked="!flat" @click="view(false)">
+              <Icon n="Folder" />按目录分组<Icon v-if="!flat" class="end" n="Check" />
+            </button>
+            <button role="menuitemradio" :aria-checked="flat" @click="view(true)">
+              <Icon n="List" />平铺全部服务<Icon v-if="flat" class="end" n="Check" />
+            </button>
+          </div>
+        </div>
+        <button title="导入项目" @click="dialog('import')"><Icon n="Plus" /></button>
+      </div>
+      <StatusFilter v-if="project" v-model="filter" :counts="allCounts" />
+      <div class="tree">
+        <template v-for="{p,entries,branches} in tree" :key="p.root">
+          <div class="project-row">
+          <button class="project" data-sort="projects" :data-key="p.root" @pointerdown="sortProject" :title="p.root + ' · 拖动排序'" :aria-expanded="expanded.includes(p.root)" @click="toggleProject(p.root)">
+            <Icon n="Box" /><b>{{ p.name }}</b
+            ><small class="end">{{ entries.length }}</small
+            ><Icon :n="expanded.includes(p.root) ? 'ChevronDown' : 'ChevronRight'" />
+          </button>
+          <button class="more-project" title="更多操作" :aria-label="p.name + ' 更多操作'" aria-haspopup="true" :aria-expanded="projectMenu?.p.root===p.root" @click="showMenu(p,$event)"><Icon n="Ellipsis" /></button>
+          </div>
+          <template v-if="expanded.includes(p.root)">
+            <button v-if="!entries.length" class="clear-filter" @click="filter = ''; search = ''">无匹配服务 · 清除筛选</button>
+            <div v-for="[g,services] in branches" :key="g">
+              <button v-if="!flat" class="folder" @click="toggle(p.root,g)">
+                <Icon :n="!collapsed(p.root).includes(g) || search || filter ? 'ChevronDown' : 'ChevronRight'" /><Icon
+                  n="Folder"
+                />{{ g }}
+              </button>
+              <template v-if="flat || !collapsed(p.root).includes(g) || search || filter">
+                <button
+                  v-for="s in services"
+                  :key="s.dir"
+                  :data-sort="p.root + '|' + g" :data-key="s.dir" @pointerdown="sortService($event, p, g)"
+                  class="service"
+                  :class="{ sel: !batch && p.root===root && selected?.dir === s.dir, flat }"
+                  @click="open(s,p)"
+                  :title="s.name"
+                >
+                  <i class="dot" :class="treePhase(p,s)" :title="labels[treePhase(p,s)]" /><span>{{stars.includes(p.root+'|'+s.dir)?'★ ':''}}{{ s.name }}</span
+                  ><small class="end">{{ s.port || '' }}</small>
+                </button>
+              </template>
+            </div>
+          </template>
+        </template>
+      </div>
+      <Preferences ref="prefs" :projects="projects" :current="root" />
+      <button class="add" @click="dialog('import')"><Icon n="FolderInput" />导入项目</button>
+    </aside>
+    <main v-if="project && selected" :inert="!!modal || !!projectMenu || !!merged || !!hub">
+      <header>
+        <template v-if="batch">
+          <Icon n="Boxes" /><b>批量管理</b><Icon n="ChevronRight" />
+          <ProjectPicker :projects="projects" :current="project" @select="switchBatchProject" />
+        </template>
+        <template v-else><Icon n="PanelsTopLeft" /><span>{{ project.name }}</span><Icon n="ChevronRight" /><b>{{ selected.name }}</b></template>
+        <button v-if="!batch" class="favorite" :class="{pinned:stars.includes(activeId)}" title="收藏并置顶" @click="star(activeId)">{{stars.includes(activeId)?'★':'☆'}}</button>
+        <label class="search end"
+          ><Icon n="Search" /><input v-if="batch && batchTab==='groups'" placeholder="搜索组合或成员服务" v-model="groupSearch" /><input v-else placeholder="搜索服务、端口或启动类" v-model="search"
+        /></label>
+        <button title="重新扫描项目" @click="inspect(root)"><Icon n="RefreshCw" /></button>
+      </header>
+      <div class="page">
+        <template v-if="!batch">
+          <div class="bar quick-tools">
+            <select aria-label="切换环境" :value="project.profileConfig?.mode||''" @change="changeProfile(($event.target as HTMLSelectElement).value)"><option value="">继承环境</option><option v-for="m in ['local','dev','test']" :key="m">{{m}}</option></select>
+            <button @click="hub='runtime'">运行环境</button><button @click="hub='policy'">服务策略</button>
+            <button @click="hub='ai'">故障诊断</button>
+            <small v-if="git" class="branch" :title="git">{{git}}</small>
+            <button class="end" @click="quick('code')">VS Code</button><button title="打开项目目录" @click="quick('folder')"><Icon n="Folder"/></button>
+            <button title="打开终端" @click="quick('terminal')"><Icon n="Terminal"/></button><button title="浏览器打开" :disabled="!selected.port" @click="quick('browser')"><Icon n="Eye"/></button>
+          </div>
+          <button class="diagnostic" v-if="status?.hint && phase(selected)!=='running'" @click="hub='ai'">{{status.hint}}</button>
+          <div class="bar hero">
+            <div class="logo"><Icon n="Box" /></div>
+            <div class="name">
+              <div class="bar">
+                <h1>{{ selected.name }}</h1>
+                <span class="tag" :class="phase(selected)" :title="phaseHint(phase(selected))" role="status"
+                  ><i class="dot" :class="phase(selected)" />{{ label(selected) }}{{status?.health?' · '+status.health:''}}</span
+                >
+              </div>
+              <small
+                >{{ selected.kind }}　/　{{
+                  selected.manual ? shellName : selected.dir === '@web' ? 'run ' + selected.class : project.profileConfig?.mode || selected.profile || '继承项目环境'
+                }}</small
+              >
+            </div>
+            <button v-if="selected.dir !== '@web'" @click="configure(selected)" class="end">
+              <Icon n="Settings2" />启动配置
+            </button>
+            <button
+              v-else
+              class="end install"
+              :disabled="live(selected) || running"
+              :title="live(selected) ? '请先停止当前服务再安装依赖' : selected.kind + ' install'"
+              @click="dialog('install')"
+            >
+              <Icon n="PackagePlus" />{{ phase(selected) === 'installing' ? '正在安装' : '安装依赖' }}
+            </button>
+            <button v-if="live(selected)" @click="act('stop', [selected])">
+              <Icon n="Square" />{{ phase(selected) === 'installing' ? '取消安装' : '停止' }}
+            </button>
+            <button
+              :disabled="['waiting','building', 'installing'].includes(phase(selected))"
+              :class="{ primary: !live(selected) || selected.dir === '@web' || !!selected.manual }"
+              @click="act(live(selected) ? 'restart' : 'start', [selected])"
+            >
+              <Icon :n="live(selected) ? 'RotateCw' : 'Play'" />{{ live(selected) ? '重启' : '启动' }}
+            </button>
+            <button
+              v-if="selected.dir !== '@web' && !selected.manual"
+              :disabled="['waiting','building'].includes(phase(selected))"
+              :class="{ primary: live(selected) }"
+              @click="act('build', [selected])"
+              title="先停止当前服务，编译成功后重新启动"
+            >
+              <Icon n="Hammer" />编译并{{ live(selected) ? '重启' : '启动' }}
+            </button>
+          </div>
+          <div class="metrics">
+            <div v-for="stat in stats" :key="stat.n">
+              <div>
+                <small class="bar"><Icon :n="stat.n" />{{ stat.label }}</small
+                ><strong
+                  >{{ stat.value }} <em>{{ stat.unit }}</em></strong
+                >
+              </div>
+              <svg v-if="stat.data.length > 1" viewBox="0 0 120 44" class="graph">
+                <polyline
+                  :points="points(stat.data)"
+                  fill="none"
+                  :stroke="stat.color"
+                  stroke-width="2"
+                /></svg
+              ><Icon v-else n="Activity" />
+            </div>
+          </div>
+          <div class="meta" :style="{gridTemplateColumns:'minmax(0, 2.4fr) repeat(' + Math.min(4,details.length-1) + ', minmax(0,1fr))'}">
+            <div
+              v-for="[k, v] in details"
+              :key="String(k)"
+            >
+              <small>{{ k }}</small><code :title="String(v || '—')">{{ v || '—' }}</code>
+            </div>
+          </div>
+          <section class="console" :class="{ max }">
+            <div class="bar">
+              <Icon n="Terminal" /><b>运行日志</b><span>{{ selected.name }}</span>
+              <label class="search end"
+                ><Icon n="Search" /><input v-model="logFilter" placeholder="筛选日志"
+              /></label>
+              <button
+                title="高级搜索" @click="merged={title:selected.name,sources:[{id:activeId,title:selected.name}]}" >.*</button>
+              <button title="独立日志窗口" @click="detach"><Icon n="PanelsTopLeft"/></button>
+              <button @click="toggleWrap"
+                :aria-pressed="wrap"
+                :class="{ on: wrap }"
+                :title="wrap ? '关闭自动换行，横向滚动' : '开启自动换行'"
+              >
+                <Icon n="WrapText" />
+              </button>
+              <button @click="errorsOnly = !errorsOnly" :class="{ on: errorsOnly }">仅错误</button>
+              <button
+                @click="paused = !paused"
+                :class="{ on: paused }"
+                :title="paused ? '恢复显示' : '暂停显示'"
+              >
+                <Icon :n="paused ? 'Play' : 'Pause'" />
+              </button>
+              <button
+                @click="
+                  () => {
+                    follow = true
+                    bottom()
+                  }
+                "
+                :class="{ on: follow }"
+                title="跟随末尾"
+              >
+                <Icon n="ArrowDownToLine" />
+              </button>
+              <button @click="logs = []" title="清空视图"><Icon n="Trash2" /></button>
+              <button @click="max = !max" title="切换全屏日志">
+                <Icon :n="max ? 'Minimize2' : 'Maximize2'" />
+              </button>
+            </div>
+            <div
+              ref="output"
+              class="output"
+              :class="{ nowrap: !wrap }"
+              @wheel="
+                (e) => {
+                  if (e.deltaY < 0) follow = false
+                }
+              "
+            >
+              <p v-if="!info.length">
+                {{
+                  paused
+                    ? '已暂停日志显示'
+                    : logs.length
+                      ? '没有匹配的日志'
+                      : live(selected)
+                        ? '等待进程输出…'
+                        : '启动服务后，标准输出和错误日志将在这里显示。'
+                }}
+              </p>
+              <div class="line" v-for="l in info" :key="l.seq" :class="l.kind">
+                <time>{{ l.time }}</time><b>{{
+                  { system: 'SYS', err: 'ERR', warn: 'WARN', progress: '进度' }[l.kind] || 'OUT'
+                }}</b
+                ><span>{{ l.text }}</span>
+              </div>
+            </div>
+          </section>
+        </template>
+        <template v-else>
+          <div class="bar batch-head">
+            <div class="import-modes" aria-label="批量管理视图">
+              <button :class="{chosen:batchTab==='services'}" :aria-pressed="batchTab==='services'" @click="batchTab='services'"><Icon n="List" />服务列表 <span>{{ list.length }}</span></button>
+              <button :class="{chosen:batchTab==='groups'}" :aria-pressed="batchTab==='groups'" @click="batchTab='groups'"><Icon n="Layers" />启动组合 <span>{{ groups.length }}</span></button>
+            </div>
+            <StatusFilter v-if="batchTab==='services'" v-model="filter" class="end" :counts="projectCounts" />
+            <div v-else class="bar end">
+              <button v-if="removedGroups.length" @click="dialog('restoreGroups')">已移除 ({{ removedGroups.length }})</button>
+              <button class="primary" @click="editGroup()"><Icon n="Plus" />新建组合</button>
+            </div>
+          </div>
+          <section v-if="batchTab==='groups'" :key="root" class="group-list">
+            <div v-if="!matchedGroups.length" class="no-groups">
+              <Icon n="Layers" />
+              <b>{{ groups.length ? '没有匹配的组合' : '当前项目还没有启动组合' }}</b>
+              <button v-if="groups.length" @click="groupSearch=''">清除搜索</button>
+              <small v-else>点击「新建组合」，选择需要一起启动的服务。</small>
+            </div>
+            <article v-for="(g,i) in matchedGroups" :key="i" class="group-card">
+              <div class="bar">
+                <div class="group-info">
+                  <b>{{ g.name }}</b>
+                  <small>{{ g.cross ? '跨项目 · ' : '' }}{{ g.custom ? '自定义' : g.entry.group===g.entry.original ? 'VS Code' : 'VS Code · 本地已修改' }}　·　{{ g.ready }} / {{ g.items.length }} 个服务运行中</small>
+                </div>
+                <div class="bar group-actions end">
+                  <button :disabled="!g.items.length" class="merge-group" @click="merged={title:g.name,sources:g.items}"><Icon n="Terminal"/>聚合日志</button>
+                  <button class="edit-group" :disabled="running" @click="editGroup(g.entry)"><Icon n="Pencil" />编辑</button>
+                  <button :disabled="running || !g.items.some(i=>i.busy)" @click="controlGroup(g,'stop')"><Icon n="Square" />停止</button>
+                  <button :disabled="running || !!g.missing || !g.items.length || g.items.some(i => i.phase==='installing')" @click="controlGroup(g,'restart')"><Icon n="RotateCw" />重启</button>
+                  <button class="primary" :disabled="running || !!g.missing || g.items.every(i=>i.busy)" @click="controlGroup(g,'start')"><Icon n="Play" />启动组合</button>
+                </div>
+              </div>
+              <small v-if="g.missing" class="error missing-member">{{g.missing}} 个成员不可用，请编辑组合或重新导入项目。</small>
+              <div class="bar group-members">
+                <div v-for="i in g.items" :key="i.id" class="member-chip">
+                  <button :title="i.title+' · '+labels[i.phase]+' · 查看日志'" @click="open(i.s,i.p)"><i class="dot" :class="i.phase"/><span>{{ g.cross ? i.title : g.entry.group.aliases?.[i.id] || i.s.name }}</span><small v-if="i.phase==='waiting'">等待依赖</small></button>
+                  <button class="edit-member" :title="'编辑成员 · '+i.title" @click="editGroup(g.entry,[],i.id)"><Icon n="Pencil"/></button>
+                </div>
+              </div>
+            </article>
+          </section>
+          <template v-else>
+          <div class="bar bulk">
+            <b>已选 {{ chosen.length }} 项</b
+            ><button v-if="chosen.length" @click="checked = []">清空</button>
+            <button class="end" :disabled="!chosen.length" @click="mergeSelection"><Icon n="Terminal"/>聚合日志</button>
+            <button :disabled="!chosen.length" @click="editGroup(undefined,checked)">
+              <Icon n="Layers" />保存为组合
+            </button>
+            <button :disabled="!chosen.length" @click="act('stop', chosen)">
+              <Icon n="Square" />停止
+            </button>
+            <button :disabled="!chosen.length" @click="act('restart', chosen)">
+              <Icon n="RotateCw" />重启
+            </button>
+            <button class="primary" :disabled="!chosen.length" @click="act('start', chosen)">
+              <Icon n="Play" />启动
+            </button>
+          </div>
+          <div class="table service-table" :key="root">
+            <table>
+              <colgroup><col class="pick-col"/><col/><col class="module-col"/><col class="state-col"/><col class="port-col"/><col class="cpu-col"/><col class="ram-col"/><col class="action-col"/></colgroup>
+              <thead>
+                <tr>
+                  <th>
+                    <input
+                      aria-label="全选筛选结果"
+                      type="checkbox"
+                      :checked="shown.length > 0 && shown.every((s) => checked.includes(s.dir))"
+                      @change="toggleAll"
+                    />
+                  </th>
+                  <th>服务名称</th>
+                  <th>模块</th>
+                  <th>状态</th>
+                  <th>端口</th>
+                  <th>CPU</th>
+                  <th>内存</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="s in shown" :key="s.dir" :class="{ picked: checked.includes(s.dir) }">
+                  <td>
+                    <input type="checkbox" v-model="checked" :value="s.dir" :aria-label="s.name" />
+                  </td>
+                  <td>
+                    <button class="link" :title="s.name" @click="open(s)">{{ s.name }}</button>
+                  </td>
+                  <td :title="s.module">{{ s.module }}</td>
+                  <td>
+                    <span class="tag" :class="phase(s)" :title="phaseHint(phase(s))"
+                      ><i class="dot" :class="phase(s)" />{{ label(s) }}</span
+                    >
+                  </td>
+                  <td>{{ s.port || '—' }}</td>
+                  <td>{{ state(s).cpu == null ? '—' : state(s).cpu + '%' }}</td>
+                  <td>{{ state(s).memory == null ? '—' : state(s).memory + ' MB' }}</td>
+                  <td>
+                    <div class="bar">
+                      <button
+                        @click="act(live(s) ? 'stop' : 'start', [s])"
+                        :title="live(s) ? '停止' : '启动'"
+                      >
+                        <Icon :n="live(s) ? 'Square' : 'Play'" /></button
+                      ><button
+                        :disabled="['waiting','installing'].includes(phase(s))"
+                        title="重启"
+                        @click="act('restart', [s])"
+                      >
+                        <Icon n="RotateCw" /></button
+                      ><button title="查看日志" @click="open(s)"><Icon n="Terminal" /></button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-if="!shown.length">没有匹配的服务</p>
+          </div>
+          </template>
+        </template>
+        <footer title="仅统计已收到启动完成日志的服务。关闭窗口后驻留托盘，退出程序才会停止服务。">
+          <i class="dot" :class="totals.phase" />{{ counts }}<span v-if="list.some(live)">· 退出时停止</span
+          ><span class="end" :title="root">{{ root }}</span>
+        </footer>
+      </div>
+    </main>
+    <main v-else class="empty">
+      <div>
+        <div class="logo"><Icon n="FolderInput" /></div>
+        <h1>拖入项目文件夹</h1>
+        <p>自动识别 Java、前端、Go、Python、PHP、Rust，也可手动填写命令。</p>
+        <button class="primary" @click="dialog('import')"><Icon n="Plus" />导入本地项目</button>
+      </div>
+    </main>
+    <Hub v-if="hub" :key="root+activeId" :tab="hub" :project="project" :service="selected" :projects="projects" :states="states" :lines="logs.map(l=>l.text).join('\n')" :recent="recent" :stars="stars" :trend="trend" :report="reports[activeId]||''" @close="hub=''" @save="persist" @restore="restore" @open="openById" @star="star" @analyze="analyze(activeId)"/>
+    <MergedLogs v-if="merged" :sources="merged.sources" :title="merged.title" @close="merged=undefined" />
+    <div v-if="projectMenu" class="project-menu-layer" @click.self="projectMenu=undefined" @contextmenu.prevent="projectMenu=undefined">
+      <div ref="menuBox" class="project-menu" :style="{left:projectMenu.left+'px', top:projectMenu.top+'px'}">
+        <button @click="showBatch('services', projectMenu.p)"><Icon n="Boxes" />批量管理</button>
+        <button @click="showBatch('groups', projectMenu.p)"><Icon n="Layers" />启动组合</button>
+        <button class="remove-project" @click="confirmRemoval(projectMenu.p)"><Icon n="FolderMinus" />从列表移除…</button>
+      </div>
+    </div>
+    <div class="overlay" v-if="modal" @click.self="!pending && dialog()">
+      <div class="modal" :class="{ wide: preview || modal==='group' }">
+        <div class="bar heading">
+          <h2>
+            {{
+              modal === 'deleteGroup' ? '删除启动组合？' : modal === 'restoreGroups' ? '恢复已移除的 VS Code 组合' :
+              modal === 'remove' ? '从列表移除项目？' : modal === 'manual' ? (manual.dir ? '编辑启动配置' : '添加本地项目') : modal === 'config'
+                ? '启动配置 · ' + config?.name
+                : modal === 'install'
+                  ? '安装项目依赖'
+                  : modal === 'group'
+                    ? (editing ? '编辑启动组合' : '新建启动组合')
+                    : preview
+                      ? '导入项目 · ' + preview.name
+                      : '导入本地项目'
+            }}
+          </h2>
+          <button class="end" :disabled="pending" @click="dialog()" title="关闭"><Icon n="X" /></button>
+        </div>
+        <div class="import-modes" v-if="(modal === 'import' && !preview) || (modal === 'manual' && !manual.dir)">
+          <button :class="{ chosen: modal === 'import' }" :disabled="pending" @click="modal = 'import'; problem = ''">自动扫描</button>
+          <button :class="{ chosen: modal === 'manual' }" :disabled="pending" @click="modal === 'import' && addManual()">手动添加</button>
+        </div>
+        <form class="manual-form" v-if="modal === 'manual'" @submit.prevent="saveManual(false)">
+          <label>项目 / 服务名称<input v-model="manual.name" name="name" required maxlength="80" placeholder="例如 订单服务" /></label>
+          <label>工作目录<div class="bar"><input v-model="path" name="folder" :readonly="!!manual.dir" required placeholder="拖入文件夹，或粘贴完整路径" /><button type="button" v-if="!manual.dir" @click="chooseDirectory(false)" :disabled="pending"><Icon n="Folder" />选择目录</button></div></label>
+          <label>启动命令 · {{ shellName }}<input v-model="manual.command" name="command" required spellcheck="false" placeholder="例如 java -jar app.jar 或 npm run dev" /></label>
+          <label>启动成功关键词（选填）<input v-model="manual.ready" name="ready" placeholder="例如 Server ready，留空自动识别常见框架" /></label>
+          <label class="allow-manual"><input type="checkbox" v-model="manual.mcp" />允许 MCP 调用此服务（还需授权项目）</label>
+          <small>相同目录的命令会归入同一项目。请使用可信的前台命令，内容以明文保存，请勿填写密码或令牌。</small>
+          <p class="error" v-if="problem">{{ problem }}</p>
+          <div class="bar actions">
+            <button type="button" class="end" @click="dialog()" :disabled="pending">取消</button>
+            <button type="submit" :class="{ primary: !!manual.dir }" :disabled="pending">{{ manual.dir ? '保存配置' : '仅保存' }}</button>
+            <button v-if="!manual.dir" type="button" class="primary" :disabled="pending || !path.trim() || !manual.name.trim() || !manual.command.trim()" @click="saveManual(true)"><Icon n="Play" />保存并启动</button>
+          </div>
+        </form>
+        <template v-else-if="modal === 'remove' && removal">
+          <div class="remove-target"><b>{{ removal.name }}</b><small>{{ removal.root }}</small></div>
+          <p>只移除 DevPilot 中的项目、启动配置和组合，并撤销该项目的 MCP 授权。</p>
+          <p class="summary">本地项目文件和已有日志都会保留。之后可以重新导入项目。</p>
+          <p v-if="busyServices.length" class="warn">请先停止这些服务再移除项目。{{ busyServices.map(s => s.name).join('、') }}</p>
+          <p v-if="problem" class="error">{{ problem }}</p>
+          <div class="bar actions">
+            <button ref="cancelRemove" class="end" :disabled="pending" @click="dialog()">取消</button>
+            <button class="primary confirm-remove" :disabled="!!busyServices.length || running || pending" @click="removeProject">从列表移除</button>
+          </div>
+        </template>
+        <template v-else-if="modal === 'install' && selected && project">
+          <b>{{ project.name }}</b><small>{{ project.root }}</small>
+          <code class="install-cmd">{{ selected.kind }} install</code>
+          <small
+            >安装可能更新锁文件并执行依赖脚本。只对可信项目继续。完成后可以在运行日志查看结果，服务不会自动启动。</small
+          >
+          <div class="bar actions">
+            <button class="end" @click="dialog()">取消</button>
+            <button
+              class="primary"
+              :disabled="live(selected) || running"
+              @click="
+                () => {
+                  dialog()
+                  paused = false
+                  errorsOnly = false
+                  logFilter = ''
+                  follow = true
+                  act('install', [selected])
+                }
+              "
+            >
+              确认安装
+            </button>
+          </div>
+        </template>
+        <template v-else-if="modal === 'import'">
+          <template v-if="preview">
+            <small>{{ preview.root }}</small>
+            <div class="summary">
+              识别到 {{ preview.services.length }} 个服务、{{ effectiveImports(preview).length }} 个可用的 VS Code
+              启动组合
+            </div>
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>服务</th>
+                    <th>模块</th>
+                    <th>启动入口</th>
+                    <th>端口</th>
+                    <th>产物</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="s in preview.services" :key="s.dir">
+                    <td>{{ s.name }}</td>
+                    <td>{{ s.module }}</td>
+                    <td :title="s.manual?.command || s.class">{{ s.manual?.command || s.class }}</td>
+                    <td>{{ s.port || '—' }}</td>
+                    <td>{{ s.manual ? s.kind : s.dir === '@web' ? s.kind : s.kind === 'Maven' ? 'Maven 主类' : s.jar ? 'JAR' : '待编译' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-for="warn in conflicts(preview.services)" class="warn" :key="warn">
+              潜在端口冲突　{{ warn }}
+            </div>
+            <label v-if="preview.services.some((s) => !s.manual && s.dir !== '@web')"
+              >项目 JDK 目录<input v-model="preview.jdk" placeholder="留空使用系统 PATH 中的 java"
+            /></label>
+            <div class="bar actions">
+              <small>导入不会启动服务。请只运行可信项目。</small
+              ><button class="primary end" @click="accept">确认导入</button>
+            </div>
+          </template>
+          <template v-else>
+            <button type="button" class="drop" @click="chooseDirectory(true)" :disabled="pending"><Icon n="FolderInput" />点击选择项目目录，或将文件夹拖到这里</button>
+            <small>Java · Node.js · Go · Python · PHP · Rust　其他项目可手动添加</small>
+            <form @submit.prevent="inspect(path)">
+              <label
+                >或粘贴文件夹完整路径<input v-model="path" placeholder="项目根目录" required
+              /></label>
+              <p class="error" v-if="problem">{{ problem }}</p>
+              <button class="primary end" :disabled="pending || !path.trim()">
+                {{ pending ? '扫描中…' : '扫描项目' }}
+              </button>
+            </form>
+          </template>
+        </template>
+        <form v-else-if="modal === 'config' && config" @submit.prevent="save">
+          <small>{{ config.class }}</small>
+          <label>JDK 目录（项目共用）<input v-model="javaHome" placeholder="留空使用系统 PATH" /></label>
+          <div class="bar">
+            <label
+              >Spring Profile<input v-model.trim="config.profile" placeholder="继承项目配置" /></label
+            ><label
+              >最大堆内存（MB）<input
+                type="number"
+                min="1"
+                :value="config.heap"
+                @input="config.heap = Number(($event.target as HTMLInputElement).value) || null"
+                placeholder="JVM 默认值"
+            /></label>
+          </div>
+          <label
+            >附加 JVM 参数（每行一项）<textarea
+              rows="4"
+              v-model="config.args"
+              placeholder="-Duser.timezone=Asia/Shanghai"
+            ></textarea>
+          </label>
+          <small>参数以明文保存在本机，请勿填写密码或令牌。保存后下次启动生效。</small>
+          <div class="bar actions"><button class="end primary">保存配置</button></div>
+        </form>
+        <form v-else-if="modal === 'group'" class="group-form" @submit.prevent="saveGroup">
+          <label>组合名称<input ref="groupInput" v-model="groupName" required maxlength="160" placeholder="例如 订单联调" /></label>
+          <small v-if="editing?.key">只修改 DevPilot 中的组合，保留原始 VS Code 配置。</small>
+          <div class="group-builder">
+            <section>
+              <div class="bar"><b>添加服务</b><select class="end" v-model="memberProject" aria-label="成员项目"><option value="">全部项目</option><option v-for="p in projects" :key="p.root" :value="p.root" :title="p.root">{{p.name}}</option></select></div>
+              <input v-model="memberSearch" aria-label="搜索成员服务" placeholder="搜索项目、服务或端口" @keydown.enter.prevent />
+              <div class="member-options">
+                <label v-for="i in memberChoices" :key="i.id" :title="i.id" :class="{included:members.includes(i.id)}">
+                  <input type="checkbox" :checked="members.includes(i.id)" @change="toggleMember(i.id)"/>
+                  <span>{{ i.s.name }}</span><small class="end">{{ i.p.name }}{{ i.s.port ? ' · '+i.s.port : '' }}</small>
+                </label>
+                <small v-if="!memberChoices.length">没有匹配的服务</small>
+              </div>
+            </section>
+            <section class="member-detail">
+              <div class="bar"><b>已选 {{members.length}} 个服务</b><small>点击成员编辑</small></div>
+              <div class="member-tabs">
+                <button v-for="id in members" type="button" :title="id" :key="id" :aria-pressed="selectedMember===id" @click="selectedMember=id">{{ aliases[id] || catalog.get(id)?.title || id }}</button>
+              </div>
+              <template v-if="selectedMember">
+                <div class="bar member-name"><b :title="selectedMember">{{catalog.get(selectedMember)?.title || selectedMember}}</b><button class="end delete-group remove-member" type="button" @click="toggleMember(selectedMember)"><Icon n="X"/>移除成员</button></div>
+                <div class="bar member-fields">
+                  <label>组合内别名<input v-model.trim="aliases[selectedMember]" maxlength="36" :placeholder="catalog.get(selectedMember)?.s.name"/></label>
+                  <label>等待上限（秒）<input v-model.number="timeouts[selectedMember]" type="number" min="1" max="3600" required /></label>
+                </div>
+                <b>等待以下服务就绪后启动</b>
+                <div class="member-options needs">
+                  <label v-for="id in members.filter(x=>x!==selectedMember)" :key="id" :title="id">
+                    <input type="checkbox" v-model="depends[selectedMember]" :value="id"/><span>{{aliases[id] || catalog.get(id)?.title || id}}</span>
+                  </label>
+                  <small v-if="members.length===1">添加其他成员后可设置依赖。</small>
+                </div>
+                <small>不勾选则直接启动。依赖须显示「运行中」。</small>
+              </template>
+              <small v-else>从左侧选择服务，可切换多个项目。</small>
+            </section>
+          </div>
+          <p v-if="memberIssue" class="error">{{memberIssue}}</p>
+          <p v-else-if="duplicateName" class="error">此项目已有同名组合，请换一个名称。</p>
+          <p v-else-if="problem" class="error">{{ problem }}</p>
+          <small v-else>{{ members.length ? '保存不会启动或停止任何服务。' : '请至少选择一个服务。' }}</small>
+          <div class="bar actions">
+            <button type="button" class="delete-group" v-if="editing" @click="askDeleteGroup"><Icon n="Trash2" />删除组合</button>
+            <button type="button" v-if="editing?.key && editing.original!==editing.group" @click="restoreGroup(editing.key)">恢复原配置</button>
+            <button type="button" class="end" @click="dialog()">取消</button>
+            <button class="primary" :disabled="!groupName.trim() || !members.length || duplicateName || !!memberIssue">保存组合</button>
+          </div>
+        </form>
+        <template v-else-if="modal==='deleteGroup' && editing">
+          <div class="remove-target"><b>{{ editing.group.name }}</b><small>{{ project?.name }} · {{ editing.group.members.length }} 个服务</small></div>
+          <p>只删除 DevPilot 中的组合。服务、进程、日志和项目文件都将保留。</p>
+          <small v-if="editing.key">此组合来自 VS Code，之后可在「已移除」中恢复。</small>
+          <div class="bar actions">
+            <button ref="cancelRemove" class="end" @click="modal='group'">取消</button>
+            <button class="primary confirm-remove" @click="deleteGroup">确认删除</button>
+          </div>
+        </template>
+        <template v-else-if="modal==='restoreGroups'">
+          <div v-for="g in removedGroups" class="bar restore-group" :key="g.key">
+            <b>{{ g.original.name }}</b><button class="end" @click="restoreGroup(g.key)"><Icon n="RotateCw" />恢复</button>
+          </div>
+          <p v-if="problem" class="error">{{ problem }}</p>
+        </template>
+      </div>
+    </div>
+    <div class="overlay dragged" v-if="drag">{{ modal === 'manual' ? '松开以填写工作目录' : '松开以扫描项目目录' }}</div>
+    <div class="notice" v-if="notice" @click="notice = ''">{{ notice }}</div>
+  </div>
+</template>

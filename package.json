@@ -1,0 +1,24 @@
+{
+  "name": "devpilot",
+  "private": true,
+  "version": "0.12.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "desktop": "tauri dev",
+    "package": "tauri build --no-bundle"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.11.1",
+    "vue": "3.5.42",
+    "lucide-static": "1.94.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.11.4",
+    "@vitejs/plugin-vue": "6.0.10",
+    "vite": "7.3.6",
+    "typescript": "5.9.3",
+    "vue-tsc": "3.3.14"
+  }
+}
