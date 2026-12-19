@@ -1,8 +1,4 @@
-use global_hotkey::{
-    hotkey::{Code, HotKey, Modifiers},
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-};
-#[cfg(any(not(feature = "smoke"), target_os = "macos"))]
+use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::fs;
 use std::{
     cell::RefCell,
@@ -83,14 +79,20 @@ pub fn autostart(enabled: Option<bool>) -> Result<bool, String> {
     startup(enabled).map_err(|e| e.to_string())
 }
 
-thread_local! {static HOTKEY: RefCell<Option<GlobalHotKeyManager>>=const{RefCell::new(None)};}
+struct Binding {
+    manager: GlobalHotKeyManager,
+    active: Option<HotKey>,
+    path: std::path::PathBuf,
+}
+thread_local! {static HOTKEY: RefCell<Option<Binding>>=const{RefCell::new(None)};}
 pub(crate) static HAS_TRAY: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
-pub struct Shortcut(pub String);
+pub struct Shortcut(pub std::sync::Mutex<String>);
+struct QuickMenu(MenuItem<tauri::Wry>);
 
 #[tauri::command]
 pub fn shortcut(value: tauri::State<Shortcut>) -> String {
-    value.0.clone()
+    value.0.lock().unwrap().clone()
 }
 
 pub fn show_main(app: &AppHandle) {
@@ -167,33 +169,157 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
-fn register(app: &AppHandle) -> String {
+const DEFAULT_KEYS: [&str; 2] = ["Ctrl+Alt+Space", "Ctrl+Alt+D"];
+fn parse_key(text: &str) -> Result<HotKey, String> {
+    let hot = text.parse::<HotKey>().map_err(|_| "快捷键格式无效")?;
+    if hot.mods.is_empty() {
+        return Err("请至少使用一个修饰键".into());
+    }
+    Ok(hot)
+}
+fn label(hot: HotKey) -> String {
+    use global_hotkey::hotkey::Modifiers;
+    let mac = cfg!(target_os = "macos");
+    let mut names = Vec::new();
+    for (modifier, name) in [
+        (Modifiers::CONTROL, "Ctrl"),
+        (Modifiers::ALT, if mac { "Option" } else { "Alt" }),
+        (Modifiers::SHIFT, "Shift"),
+        (Modifiers::SUPER, if mac { "Cmd" } else { "Win" }),
+    ] {
+        if hot.mods.contains(modifier) {
+            names.push(name)
+        }
+    }
+    let code = hot.key.to_string();
+    names.push(code.trim_start_matches("Key").trim_start_matches("Digit"));
+    names.join(" + ")
+}
+fn register(app: &AppHandle, path: std::path::PathBuf) -> String {
     let Ok(manager) = GlobalHotKeyManager::new() else {
         return String::new();
     };
-    let mask = Modifiers::CONTROL | Modifiers::ALT;
-    for (code, label) in [(Code::Space, "Space"), (Code::KeyD, "D")] {
-        let hot = HotKey::new(Some(mask), code);
-        if manager.register(hot).is_ok() {
-            let handle = app.clone();
-            GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-                if event.id == hot.id() && event.state == HotKeyState::Pressed {
-                    let ui = handle.clone();
-                    let _ = handle.run_on_main_thread(move || toggle(&ui));
-                }
-            }));
-            HOTKEY.with(|h| *h.borrow_mut() = Some(manager));
-            return format!(
-                "{} + {label}",
-                if cfg!(target_os = "macos") {
-                    "Ctrl + Option"
-                } else {
-                    "Ctrl + Alt"
-                }
-            );
+    let custom = fs::read_to_string(&path).ok();
+    let active = custom
+        .as_deref()
+        .into_iter()
+        .chain(DEFAULT_KEYS)
+        .filter_map(|s| parse_key(s.trim()).ok())
+        .find(|&key| manager.register(key).is_ok());
+    HOTKEY.with(|h| {
+        *h.borrow_mut() = Some(Binding {
+            manager,
+            active,
+            path,
+        })
+    });
+    let handle = app.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        if event.state != HotKeyState::Pressed {
+            return;
         }
+        let ui = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let matches = HOTKEY.with(|h| {
+                h.borrow()
+                    .as_ref()
+                    .and_then(|b| b.active)
+                    .is_some_and(|k| k.id() == event.id)
+            });
+            if matches {
+                toggle(&ui)
+            }
+        });
+    }));
+    active.map(label).unwrap_or_default()
+}
+impl Binding {
+    fn change(&mut self, text: &str) -> Result<String, String> {
+        let reset = text.is_empty();
+        let keys = if reset {
+            DEFAULT_KEYS
+                .iter()
+                .map(|v| parse_key(v))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            vec![parse_key(text)?]
+        };
+        let next = keys
+            .into_iter()
+            .find(|&k| Some(k) == self.active || self.manager.register(k).is_ok())
+            .ok_or("该快捷键已被占用或系统不支持，原快捷键保持不变")?;
+        let saved = if reset {
+            fs::remove_file(&self.path).or_else(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
+        } else {
+            let temp = self.path.with_extension("tmp");
+            fs::write(&temp, next.to_string()).and_then(|_| fs::rename(&temp, &self.path))
+        };
+        if let Err(e) = saved {
+            if Some(next) != self.active {
+                let _ = self.manager.unregister(next);
+            }
+            return Err(format!("无法保存快捷键 · {e}"));
+        }
+        if let Some(old) = self.active.replace(next) {
+            if old != next {
+                let _ = self.manager.unregister(old);
+            }
+        }
+        Ok(label(next))
     }
-    String::new()
+}
+#[tauri::command]
+pub async fn set_shortcut(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    keys: String,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可修改快捷键".into());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = HOTKEY.with(|h| {
+            h.borrow_mut()
+                .as_mut()
+                .ok_or_else(|| "系统快捷键不可用".to_owned())?
+                .change(&keys)
+        });
+        if let Ok(current) = &result {
+            *handle.state::<Shortcut>().0.lock().unwrap() = current.clone();
+            if let Some(item) = handle.try_state::<QuickMenu>() {
+                let _ = item.0.set_text(format!("迷你启动窗    {current}"));
+            }
+        }
+        let _ = tx.send(result);
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|_| "快捷键更新失败")?
+}
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    #[test]
+    fn roundtrip() {
+        for input in [
+            "Ctrl+Alt+Space",
+            "Ctrl+Shift+KeyK",
+            "Alt+Digit3",
+            "Super+F8",
+        ] {
+            let hot = parse_key(input).unwrap();
+            assert_eq!(parse_key(&hot.to_string()).unwrap(), hot);
+        }
+        assert!(parse_key("KeyK").is_err());
+        assert!(parse_key("Ctrl+Shift").is_err());
+    }
 }
 fn tray(app: &App, shortcut: &str) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开 DevPilot", true, None::<&str>)?;
@@ -235,6 +361,7 @@ fn tray(app: &App, shortcut: &str) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    app.manage(QuickMenu(mini));
     Ok(())
 }
 pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
@@ -272,12 +399,13 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let base = crate::smoke::report().parent().unwrap().join("app-data");
     #[cfg(not(feature = "smoke"))]
     let base = app.path().app_local_data_dir()?;
+    fs::create_dir_all(&base)?;
+    let key = register(app.handle(), base.join("shortcut.txt"));
     app.state::<crate::Shared>().lock().unwrap().archive =
         Some(crate::archive::Archive::start(base, app.handle().clone()));
-    let key = register(app.handle());
     let has_tray = tray(app, &key).is_ok();
     HAS_TRAY.store(has_tray, Ordering::Relaxed);
-    app.manage(Shortcut(key));
+    app.manage(Shortcut(std::sync::Mutex::new(key)));
     #[cfg(not(feature = "smoke"))]
     if !has_tray || !std::env::args().any(|a| a == "--background") {
         show_main(app.handle())

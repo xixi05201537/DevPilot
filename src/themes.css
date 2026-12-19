@@ -60,7 +60,7 @@
 }
 [data-theme=sage] body { --ink:#213b2d; --mut:#536d5b; --line:#ccddc8; --green:#35704a; }
 [data-theme=sakura] body { --ink:#402739; --mut:#816273; --line:#efd7df; --green:#b53f70; }
-:is([data-theme=sage],[data-theme=sakura]) :is(.modal input,.modal textarea,select,option) { background:var(--surface); }
+:is([data-theme=sage],[data-theme=sakura]) :is(.modal input,.modal textarea,.hub input,.hub textarea,select,option) { background:var(--surface); }
 body, .quick { background:var(--surface); }
 aside { background:var(--side-bg); }
 .settings-section { border-color:var(--side-edge); }
@@ -77,7 +77,7 @@ aside { background:var(--side-bg); }
 :is([data-theme=cloud],[data-theme=mist],[data-theme=sage],[data-theme=sakura]) aside :is(.view-options,.filter-list) { background:var(--surface); box-shadow:0 8px 24px #12315621; }
 [data-theme=mist] body { --green:#3465cd; --line:#d7e2ee; }
 :is([data-theme=midnight],[data-custom-dark=true]) body { --ink:#e7eef6; --mut:#abbdd0; --line:#38495c; --green:#0a8272; color-scheme:dark; --remove-text:#ffa49e; }
-:is([data-theme=midnight],[data-custom-dark=true]) :is(.modal input,.modal textarea,select,option) { background:var(--soft); }
+:is([data-theme=midnight],[data-custom-dark=true]) :is(.modal input,.modal textarea,.hub input,.hub textarea,select,option) { background:var(--soft); }
 :is([data-theme=midnight],[data-custom-dark=true]) .search input { color-scheme:dark; }
 :is([data-theme=midnight],[data-custom-dark=true]) .tag { background:#334153; color:#cfdae8; }
 :is([data-theme=midnight],[data-custom-dark=true]) .tag.running { background:#184a40; color:#83e5c4; }
@@ -131,7 +131,7 @@ aside { background:var(--side-bg); }
 [data-theme=custom] aside { color:var(--side-accent); --mut:color-mix(in srgb,var(--side-accent),var(--side-bg) 21%); border-right:1px solid var(--side-edge); }
 [data-theme=custom] aside :is(header,.folder,.folder i,button:hover,button.active,.view-options button,.service.sel) { color:var(--side-accent); --mut:var(--side-accent); }
 [data-theme=custom] aside :is(button.active,.service.sel) { background:var(--side-selected); box-shadow:inset 3px 0 var(--green); }
-[data-theme=custom] .modal :is(input,textarea,select,option) { background:var(--soft); }
+[data-theme=custom] :is(.modal,.hub) :is(input,textarea,select,option) { background:var(--soft); }
 [data-theme=custom] button.primary:not(.confirm-remove):hover { background:var(--green); filter:brightness(.94); }
 [data-theme=custom] button.confirm-remove { color:white; }
 .palette-editor { border-top:1px solid var(--line); padding-top:8px; }

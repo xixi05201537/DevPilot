@@ -4,6 +4,7 @@ import MergedLogs from './MergedLogs.vue'
 import { utility,launchService,defaults,type Profile,type Policy,type Stats } from './runtime'
 import { chooseTheme,themes,setColor,channels } from './theme'
 import Hub from './Hub.vue'
+import { diagnostics,readEndpoint,autoAnalysis } from './diagnostics'
 import Preferences from './Preferences.vue'
 import ProjectPicker from './ProjectPicker.vue'
 import { importedGroups, effectiveImports, memberIds, qualify, runGroup, cyclic, type Source, type GroupData } from './groups'
@@ -296,6 +297,7 @@ function showBatch(tab: 'services' | 'groups', p?:Project) {
   if (p && p.root !== root.value) switchProject(p.root)
   max.value = false
   batchTab.value = tab
+  hub.value = ''
   batch.value = true
 }
 function confirmRemoval(p: Project) {
@@ -388,6 +390,7 @@ function switchProject(id: string, keepFilter = false) {
   persist()
 }
 function open(s: Service, p?:Project) {
+  hub.value=''
   if(p && p.root !== root.value) switchProject(p.root,true)
   current.value = s.dir
   remember(key(s))
@@ -673,8 +676,8 @@ watch(
   },
 )
 watch(root, () => { groupSearch.value = '' })
-watch(batch, () => {
-  if (!batch.value) bottom()
+watch([batch,hub], () => {
+  if (!batch.value && !hub.value) bottom()
 })
 async function act(op: string, items: Service[]) {
   if (running.value || !project.value || !items.length) return
@@ -721,19 +724,26 @@ function changeProfile(mode:string){
  project.value.profileConfig??=defaults();project.value.profileConfig.mode=mode;persist();notify('已切换项目环境，下次启动生效')
 }
 async function quick(op:string){try{await utility(op,{root:root.value,port:selected.value?.port})}catch(e){notify(String(e))}}
+function changeTarget(id:string){
+ const item=catalog.value.get(id)
+ if(!item)return
+ if(item.p.root!==root.value)switchProject(item.p.root,true)
+ current.value=item.s.dir
+ persist()
+}
 function openById(id:string){const item=catalog.value.get(id);if(item){hub.value='';open(item.s,item.p)}}
 async function updateGit(){const folder=root.value;if(!folder)return;try{const data=await utility<{branch:string;changed:number}>('git',{root:folder});if(folder===root.value)git.value=data?.branch?'⑂ '+data.branch+(data.changed?' · '+data.changed+' 项更改':''):''}catch{if(folder===root.value)git.value=''}}
 watch(root,()=>{git.value='';updateGit()},{immediate:true})
-async function analyze(id:string){
+async function analyze(id:string,automatic=false){
  if(!id||reports.value[id]==='正在分析…')return
  reports.value[id]='正在分析…'
- try{const [,lines]=await invoke<[unknown,Line[]]>('snapshot',{id,after:0});const text=lines.slice(-80).map(l=>l.text).join('\n');reports.value[id]=await utility<string>('analyze',{id:localStorage.localModel||'qwen2.5:7b',text})}catch(e){reports.value[id]=String(e)}
+ try{const [,lines]=await invoke<[unknown,Line[]]>('snapshot',{id,after:0});const text=lines.slice(-80).map(l=>l.text).join('\n');reports.value[id]=await diagnostics<string>('analyze',{text,automatic})}catch(e){reports.value[id]=String(e)}
 }
 function observeStates(data:Record<string,Status>){
  for(const [id,st] of Object.entries(data)){
  const old=states.value[id]
  if(st.started && st.started!==old?.started)remember(id)
- if(st.phase==='failed' && old?.phase!=='failed' && localStorage.autoAI==='true')analyze(id)
+ if(st.phase==='failed' && old?.phase!=='failed' && autoAnalysis.value)analyze(id,true)
  }
 }
 function restore(data:any){
@@ -759,7 +769,7 @@ function restore(data:any){
  if([200,500,800,1200].includes(w.visibleLines))workbench.visibleLines=w.visibleLines
  for(const k of ['compact','background'] as const)if(typeof w[k]==='boolean')workbench[k]=w[k]
  stars.value=[...catalog.value.values()].filter(i=>data.portableStars.some((pair:string[])=>pair?.[0]===i.p.name && pair?.[1]===i.s.name)).map(i=>i.id)
- localStorage.stars=JSON.stringify(stars.value);persist();hub.value='';notify('已应用偏好，新增 '+added.length+' 个项目')
+ localStorage.stars=JSON.stringify(stars.value);persist();notify('已应用偏好，新增 '+added.length+' 个项目')
  }catch(e){notify(String(e))}
 }
 type GroupEdit={request:number;root:string;action:string;group:string;title:string;ids:string[]}
@@ -786,11 +796,13 @@ async function mcpEdit(data:GroupEdit){
  await invoke('group_reply',{request:data.request,error})
 }
 onMounted(() => {
+  readEndpoint().catch(()=>{autoAnalysis.value=false})
   listen<GroupEdit>('mcp-group-edit',({payload})=>mcpEdit(payload))
   window.addEventListener('focus',updateGit)
   listen<string>('archive-error', ({payload}) => notify(payload))
   listen<[string, string]>('select-service', ({ payload: [projectRoot, dir] }) => {
     if (!projects.value.some((p) => p.root === projectRoot)) return
+    hub.value=''
     switchProject(projectRoot)
     const s = list.value.find((t) => t.dir === dir)
     if (s) open(s)
@@ -816,7 +828,7 @@ onMounted(() => {
   }, 1000)
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !pending.value) {
-      if(hub.value) {hub.value='';return}
+      if(e.defaultPrevented)return
       if(merged.value) { merged.value=undefined; return }
       projectMenu.value = undefined
       viewMenu.value = false
@@ -839,14 +851,14 @@ onMounted(() => {
 
 <template>
   <div class="app" :class="{ busy: running, compact:workbench.compact }" @click="viewMenu = false">
-    <aside :inert="!!modal || !!projectMenu || !!merged || !!hub">
+    <aside :inert="!!modal || !!projectMenu || !!merged">
       <header>
         <svg width="34" height="34" viewBox="0 0 36 36">
           <path fill="#39d7ba" d="M2 5h15L32 18 17 31H2l15-13z" />
           <path fill="#249581" d="M22 5h8l5 4-6 3zM2 5l15 13L2 31l7-13z" /></svg
         >DevPilot
       </header>
-      <button :class="{ active: !batch }" @click="batch = false">
+      <button :class="{ active: !batch && !hub }" @click="batch = false;hub=''">
         <Icon n="PanelsTopLeft" />工作台
       </button>
       <button
@@ -855,7 +867,7 @@ onMounted(() => {
       >
         <Icon n="Boxes" />批量管理<span class="end">{{ list.length }}</span>
       </button>
-      <button class="tools-entry" @click="hub='overview'"><Icon n="Activity"/>开发工具</button>
+      <button class="tools-entry" :class="{active:!!hub}" @click="batch=false;max=false;hub=hub||'overview'"><Icon n="Activity"/>开发工具</button>
       <div class="caption">
         项目
         <div
@@ -911,7 +923,7 @@ onMounted(() => {
                   :key="s.dir"
                   :data-sort="p.root + '|' + g" :data-key="s.dir" @pointerdown="sortService($event, p, g)"
                   class="service"
-                  :class="{ sel: !batch && p.root===root && selected?.dir === s.dir, flat }"
+                  :class="{ sel: !hub && !batch && p.root===root && selected?.dir === s.dir, flat }"
                   @click="open(s,p)"
                   :title="s.name"
                 >
@@ -923,10 +935,11 @@ onMounted(() => {
           </template>
         </template>
       </div>
-      <Preferences ref="prefs" :projects="projects" :current="root" />
+      <Preferences :stars="stars" @restore="restore" ref="prefs" :projects="projects" :current="root" />
       <button class="add" @click="dialog('import')"><Icon n="FolderInput" />导入项目</button>
     </aside>
-    <main v-if="project && selected" :inert="!!modal || !!projectMenu || !!merged || !!hub">
+    <Hub v-if="hub" :key="activeId" :inert="!!modal || !!projectMenu || !!merged" :tab="hub" :project="project" :service="selected" :projects="projects" :states="states" :has-logs="logs.length>0" :recent="recent" :stars="stars" :trend="trend" :report="reports[activeId]||''" @close="hub=''" @save="persist" @select="changeTarget" @tab-change="hub=$event" @open="openById" @star="star" @analyze="analyze(activeId)"/>
+    <main v-else-if="project && selected" :inert="!!modal || !!projectMenu || !!merged">
       <header>
         <template v-if="batch">
           <Icon n="Boxes" /><b>批量管理</b><Icon n="ChevronRight" />
@@ -1230,7 +1243,6 @@ onMounted(() => {
         <button class="primary" @click="dialog('import')"><Icon n="Plus" />导入本地项目</button>
       </div>
     </main>
-    <Hub v-if="hub" :key="root+activeId" :tab="hub" :project="project" :service="selected" :projects="projects" :states="states" :lines="logs.map(l=>l.text).join('\n')" :recent="recent" :stars="stars" :trend="trend" :report="reports[activeId]||''" @close="hub=''" @save="persist" @restore="restore" @open="openById" @star="star" @analyze="analyze(activeId)"/>
     <MergedLogs v-if="merged" :sources="merged.sources" :title="merged.title" @close="merged=undefined" />
     <div v-if="projectMenu" class="project-menu-layer" @click.self="projectMenu=undefined" @contextmenu.prevent="projectMenu=undefined">
       <div ref="menuBox" class="project-menu" :style="{left:projectMenu.left+'px', top:projectMenu.top+'px'}">

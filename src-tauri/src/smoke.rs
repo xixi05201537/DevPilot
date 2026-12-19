@@ -15,8 +15,40 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     window.hide()?;
     let root = report().parent().unwrap().to_owned();
     assert!(root.join("alpha/build/libs/app.jar").is_file());
-    let js =
-        include_str!("../tests/ui.js").replace("__TEST_PATH__", &serde_json::to_string(&root)?);
+    let model = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", model.local_addr()?);
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Read, Write};
+        for request in 0..2 {
+            let (mut stream, _) = model.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).unwrap() > 0);
+            }
+            let headers = headers.to_lowercase();
+            assert!(headers.starts_with("post /v1/responses "));
+            assert!(headers.contains("authorization: bearer dp-test-only"));
+            let len = headers
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut buf = vec![0; len];
+            reader.read_exact(&mut buf).unwrap();
+            let body = String::from_utf8(buf).unwrap();
+            assert_eq!(body.contains("DEV_PILOT_OK"), request == 1);
+            let reply = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"MODEL_OK"}]}]}"#;
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
+        }
+    });
+    let js = include_str!("../tests/ui.js")
+        .replace("__TEST_PATH__", &serde_json::to_string(&root)?)
+        .replace("__MODEL_URL__", &serde_json::to_string(&url)?);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(2));
         window.eval(js).unwrap();
@@ -35,7 +67,13 @@ pub fn mini_check(app: AppHandle) -> Result<(), String> {
     if !crate::desktop::HAS_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("tray not registered".into());
     }
-    if app.state::<crate::desktop::Shortcut>().0.is_empty() {
+    if app
+        .state::<crate::desktop::Shortcut>()
+        .0
+        .lock()
+        .unwrap()
+        .is_empty()
+    {
         return Err("global shortcut registration failed".into());
     }
     let mini = app

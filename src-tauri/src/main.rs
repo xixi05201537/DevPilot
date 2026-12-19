@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod ai;
 mod archive;
 mod desktop;
 mod folders;
@@ -97,6 +98,7 @@ fn main() {
         working_directory,
         inspect,
         system::utility,
+        ai::diagnostics,
         system::log_window,
         control,
         run_group,
@@ -105,6 +107,7 @@ fn main() {
         mcp::configure_mcp,
         mcp::group_reply,
         desktop::shortcut,
+        desktop::set_shortcut,
         desktop::autostart,
         desktop::window_action,
         smoke::probe,
@@ -118,6 +121,7 @@ fn main() {
         working_directory,
         inspect,
         system::utility,
+        ai::diagnostics,
         system::log_window,
         control,
         run_group,
@@ -126,6 +130,7 @@ fn main() {
         mcp::configure_mcp,
         mcp::group_reply,
         desktop::shortcut,
+        desktop::set_shortcut,
         desktop::autostart,
         desktop::window_action
     ]);

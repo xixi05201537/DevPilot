@@ -5,11 +5,14 @@ import { theme, themes, chooseTheme, channels, palette, setColor, resetPalette }
 import { effectiveImports, type GroupData } from './groups'
 import { launchService,type BasicProject } from './runtime'
 import { workbench } from './workbench'
-const props = defineProps<{ projects: (GroupData & BasicProject)[]; current: string }>()
+import Migration from './Migration.vue'
+import ShortcutEditor from './ShortcutEditor.vue'
+const emit=defineEmits<{restore:[data:any]}>()
+const props = defineProps<{ stars:string[]; projects: (GroupData & BasicProject)[]; current: string }>()
 type LogSettings = { enabled: boolean; directory: string; projects: Record<string,string>; maxMb: number; retentionDays:number; projectMaxMb: Record<string,number | ''> }
 const logs = ref<LogSettings>()
 const logProject = ref('')
-const tabs = { desktop: '桌面', work: '工作台', appearance: '外观', logs: '日志存储', mcp: 'MCP' }
+const tabs = { desktop: '桌面', work: '工作台', appearance: '外观', logs: '日志存储', migration:'配置迁移', mcp: 'MCP' }
 const tab = ref<keyof typeof tabs>('desktop')
 function switchTab(next: keyof typeof tabs) {
   if (tab.value === next) return
@@ -134,7 +137,7 @@ defineExpose({ open, synced:()=>queue, allowed:()=>enabled.value?approved.value.
 <template>
   <div class="settings-section">
     <button title="迷你启动窗" @click="action('toggle')">
-      <Icon n="PanelsTopLeft" />快速启动<small class="end">{{ shortcut.replaceAll(' ', '') }}</small>
+      <Icon n="PanelsTopLeft" />快速启动<small class="end" :title="shortcut">{{ shortcut.replaceAll(' ', '') }}</small>
     </button>
     <button title="桌面与 MCP 设置" @click="open">
       <Icon n="Settings2" />设置<i
@@ -217,11 +220,9 @@ defineExpose({ open, synced:()=>queue, allowed:()=>enabled.value?approved.value.
             <div class="bar actions"><button class="primary end" :disabled="saving">保存日志设置</button></div>
           </form>
         </template>
+        <Migration v-else-if="tab==='migration'" :projects="projects" :stars="stars" @restore="emit('restore',$event);visible=false" />
         <template v-else-if="tab==='desktop'">
-        <div class="pref-row">
-          <div><b>全局快捷键</b><small>在任何应用中呼出或收起迷你启动窗</small></div>
-          <kbd>{{ shortcut || '快捷键被占用，请使用托盘' }}</kbd>
-        </div>
+        <ShortcutEditor v-model="shortcut" />
         <div class="pref-row">
           <div><b>登录时启动 DevPilot</b><small>后台驻留托盘，不自动启动业务服务</small></div>
           <input aria-label="登录时启动" type="checkbox" :checked="startup" @change="changeBoot" />
@@ -299,11 +300,13 @@ defineExpose({ open, synced:()=>queue, allowed:()=>enabled.value?approved.value.
   border-top: 1px solid #334457;
   padding-top: 9px;
 }
+.settings-section button[title="迷你启动窗"]{gap:6px;padding-inline:10px 4px}
 .settings-section small {
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;
   font-size: 11px;
 }
 .preferences {
-  width: min(620px, 92vw);
+  width: min(680px, 92vw);
   gap: 15px;
 }
 .pref-row,
