@@ -1,0 +1,66 @@
+name: Add macOS installers to an existing release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable tag with a universal ZIP
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 12
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the existing universal app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          zip=DevPilot-macOS-universal.zip
+          gh release download "$TAG" --pattern "$zip" --pattern SHA256SUMS.txt
+          grep -E '^[[:xdigit:]]{64}  DevPilot-macOS-universal\.zip$' SHA256SUMS.txt | shasum -a 256 -c -
+          ditto -x -k "$zip" unpacked
+          test "$(plutil -extract CFBundleShortVersionString raw unpacked/DevPilot.app/Contents/Info.plist)" = "${TAG#v}"
+      - run: bash scripts/package-macos.sh unpacked/DevPilot.app artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers
+          path: artifacts/*.dmg
+          if-no-files-found: error
+  attach:
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installers
+      - name: Add verified DMGs without replacing existing files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          sha256sum DevPilot-macOS-Apple-Silicon.dmg DevPilot-macOS-Intel.dmg > SHA256SUMS-macOS.txt
+          gh release upload "$TAG" ./*.dmg SHA256SUMS-macOS.txt
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          cat > downloads.md <<EOF
+          **macOS**　[Apple 芯片（M 系列）]($base/DevPilot-macOS-Apple-Silicon.dmg) · [Intel 芯片]($base/DevPilot-macOS-Intel.dmg)
+
+          打开「 → 关于本机」确认芯片。下载对应的 DMG，打开后将 DevPilot 拖入「应用程序」。应用尚未通过 Apple 公证。
+
+          ---
+          EOF
+          gh release view "$TAG" --json body --jq .body >> downloads.md
+          gh release edit "$TAG" --notes-file downloads.md

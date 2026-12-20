@@ -50,12 +50,14 @@ jobs:
           codesign --verify --deep --strict "$app"
           mkdir -p artifacts
           ditto -c -k --keepParent "$app" artifacts/DevPilot-macOS-universal.zip
+          bash scripts/package-macos.sh "$app" artifacts
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ runner.os }}
           path: |
             artifacts/*.exe
             artifacts/*.zip
+            artifacts/*.dmg
           if-no-files-found: error
           overwrite: true
   publish:
@@ -80,7 +82,7 @@ jobs:
           set -euo pipefail
           tag="v$(node scripts/release-version.mjs "$GITHUB_RUN_NUMBER")"
           cd artifacts
-          sha256sum DevPilot.exe DevPilot-Setup.exe DevPilot-Windows-x64.zip DevPilot-macOS-universal.zip > SHA256SUMS.txt
+          sha256sum DevPilot.exe DevPilot-Setup.exe DevPilot-Windows-x64.zip DevPilot-macOS-universal.zip DevPilot-macOS-Apple-Silicon.dmg DevPilot-macOS-Intel.dmg > SHA256SUMS.txt
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
             echo 'Newer main revision exists, skipping superseded build.'
             exit 0
@@ -89,6 +91,14 @@ jobs:
             if [[ "$(jq -r .isDraft ../existing.json)" == false ]]; then exit 0; fi
             gh release upload "$tag" ./* --clobber
           else
-            gh release create "$tag" ./* --draft --target "$GITHUB_SHA" --title "DevPilot $tag" --generate-notes
+            base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+            cat > ../downloads.md <<EOF
+          **macOS**　[Apple 芯片（M 系列）]($base/DevPilot-macOS-Apple-Silicon.dmg) · [Intel 芯片]($base/DevPilot-macOS-Intel.dmg)
+
+          在「 → 关于本机」确认芯片。打开 DMG，将 DevPilot 拖入「应用程序」。应用尚未通过 Apple 公证，通用 ZIP 供自动更新使用。
+
+          **Windows x64**　[安装版]($base/DevPilot-Setup.exe) · [便携版]($base/DevPilot-Windows-x64.zip)
+          EOF
+            gh release create "$tag" ./* --notes-file ../downloads.md --draft --target "$GITHUB_SHA" --title "DevPilot $tag" --generate-notes
           fi
           gh release edit "$tag" --draft=false --latest

@@ -19,6 +19,8 @@ Rust + Tauri 2 + Vue 3 的本地服务工作台。桌面程序直接管理本机
 
 ## 安装、更新与回滚
 
+- macOS 打开「 → 关于本机」。显示 Apple M 系列芯片请下载 [Apple 芯片版](https://github.com/xixi05201537/DevPilot/releases/latest/download/DevPilot-macOS-Apple-Silicon.dmg)，显示 Intel 处理器请下载 [Intel 版](https://github.com/xixi05201537/DevPilot/releases/latest/download/DevPilot-macOS-Intel.dmg)。打开 DMG，把 DevPilot 拖入「应用程序」，再推出磁盘映像。通用 ZIP 留给应用内更新。
+
 - Windows x64 可解压便携版，或运行 DevPilot-Setup.exe 安装到当前用户的 %LOCALAPPDATA%\Programs\DevPilot，安装器创建开始菜单快捷方式。请先确认托管任务可以停止，再从托盘退出旧版。首次安装不会接管便携版进程。
 - 升级同一安装目录时保留上一个不同版本的程序文件。再次运行安装器，出现恢复选项时选择「否」可切回上一版本。回滚只替换程序文件，升级前请另行备份配置。
 - 0.16 起默认在启动时及每 6 小时检查公开稳定版本。可在「设置 → 更新」关闭自动检查、手动检查或下载。发现新版本后点击左侧提示，确认下载并重启。请先停止托管任务，包括编译、安装依赖、等待依赖及自动重试，否则应用会拒绝替换。
@@ -30,8 +32,8 @@ Rust + Tauri 2 + Vue 3 的本地服务工作台。桌面程序直接管理本机
 仓库的 .github/workflows/release.yml 在推送到 main 或从 main 手动运行时触发。仓库需开启 GitHub Actions，允许发布任务用内置 GITHUB_TOKEN 写入仓库内容。无需向应用或代码添加个人令牌。其他分支不会发布。
 
 1. scripts/release-version.mjs 将工作流运行编号加到基础版本的补丁号。例如 0.16.0 的第 12 次运行构建 0.16.12。仅修改 CI 工作目录，重新运行同一次构建使用原标签。升级版本系列时同步调整 package.json、package-lock.json、Cargo.toml、Cargo.lock 和 tauri.conf.json 的基础版本。
-2. Windows 构建、测试、制作安装包与便携版。macOS 构建 Intel 与 Apple Silicon 通用应用。两个构建均成功后，发布任务再次检查 main 当前提交，跳过已被更新提交取代的构建。
-3. 创建草稿、上传 DevPilot.exe、DevPilot-Setup.exe、Windows ZIP、macOS ZIP 和 SHA256SUMS.txt 后将版本标为 Latest。失败时先在 GitHub Actions 查看出错环节。公开稳定版才会出现在应用中。
+2. Windows 构建、测试、制作安装包与便携版。macOS 构建通用应用，拆分 arm64 和 x86_64，逐个签名、制作并挂载检查 DMG。两个构建均成功后，发布任务再次检查 main 当前提交，跳过已被更新提交取代的构建。
+3. 创建草稿、上传 DevPilot.exe、DevPilot-Setup.exe、Windows ZIP、两款 macOS DMG、通用 ZIP 和 SHA256SUMS.txt 后将版本标为 Latest。失败时先在 GitHub Actions 查看出错环节。公开稳定版才会出现在应用中。
 
 ## AI 模型与日志诊断
 
@@ -243,4 +245,3 @@ cargo test --manifest-path src-tauri/Cargo.toml --release
 Windows 端到端检查使用 `pwsh -File scripts/smoke.ps1`。脚本创建隔离的 WebView 配置和测试工程，使用 JDK、Gradle 8.7 和本机 Node。测试要求 47831、47832、47833、47834 四个回环端口空闲，测试数据留在 src-tauri/target 下。先构建临时的 Java 测试 JAR，再从窗口验证延迟启动、重启后的就绪判断、前端编译失败和恢复、目录和平铺切换、单项和批量操作、日志进度合并和换行、工作区恢复并跳过已运行服务、历史日志与书签、源码变更后按模块编译、环境变量、端口列表、JVM 采样期间切换菜单、模拟模型连接与日志分析、凭据保存和清除、独立日志窗口、正则搜索、配置迁移、迷你窗、MCP、离线 npm 安装、前端子进程和退出清理。测试工程的 bootJar 任务由普通 Gradle Jar 任务实现，不依赖真实业务系统。
 
 在本机对 sa-server 做只读验证可将 DP_SAMPLE 环境变量设置为工程根目录，再执行 `cargo test --manifest-path src-tauri/Cargo.toml --release --test scanner -- --include-ignored`。
-
