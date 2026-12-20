@@ -195,7 +195,7 @@ aside{position:relative}.side-size{position:absolute;right:-3px;top:0;width:7px;
 .service-tabs button{min-height:28px;font-size:13px;padding:0 7px;max-width:170px}
 .service-tabs button:last-child{font-size:15px;padding:0 8px 0 4px}
 .service-tabs button:last-child:hover{background:var(--line)}
-.tech{font-size:10px;font-style:normal;line-height:16px;min-width:17px;border-radius:4px;text-align:center;background:#8598b229;color:inherit;font-weight:650}.tree .service{gap:6px}.tree [data-sort] { cursor: grab; position: relative; touch-action: none; }
+.tree .service{gap:6px}.tree [data-sort] { cursor: grab; position: relative; touch-action: none; }
 .tree.sorting, .tree.sorting button { cursor: grabbing; }
 .tree .moving { opacity: .48; }
 .tree .insert-top { box-shadow: inset 0 2px #54dcc0; }

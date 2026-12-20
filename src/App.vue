@@ -24,6 +24,7 @@ import Preferences from './Preferences.vue'
 import ProjectPicker from './ProjectPicker.vue'
 import { importedGroups, effectiveImports, memberIds, qualify, runGroup, cyclic, type Source, type GroupData } from './groups'
 import StatusFilter from './StatusFilter.vue'
+import ServiceIcon from './ServiceIcon.vue'
 import { labels, phaseHint, summary } from './status'
 import { sortable, reorder } from './sort'
 import { workbench } from './workbench'
@@ -227,7 +228,6 @@ function trayOp(op:string){if(selected.value&&!modal.value&&!drawer.value&&!runn
 function menuOp(op:string){const item=projectMenu.value;if(!item?.s)return;projectMenu.value=undefined;const {p,s}=item;open(s,p);if(op==='config')configure(s);else if(op==='folder')quick('folder');else if(op==='copy')navigator.clipboard.writeText(s.manual?.command|| (s.dir==='@web'?s.kind+' run '+s.class:s.class)).then(()=>notify('已复制启动入口')).catch(()=>notify('无法访问剪贴板'));else if(op==='label')ops.value='个性化';else act(op,[s])}
 const ops=ref(''),lab=ref(false)
 const changedServices=computed(()=>list.value.filter(s=>state(s).changed && live(s)))
-const tech=(s:Service)=>({Maven:'J',Gradle:'J',Java:'J',npm:'JS',pnpm:'JS',yarn:'JS',Python:'Py',PHP:'P',Go:'Go',Rust:'Rs'} as Record<string,string>)[s.kind]||'›_'
 const realPort=(s:Service,p=project.value)=> (p&&serviceState(p,s)?.detected_port)||s.port
 const launcher=ref(''),planName=ref(''),templateName=ref(''),removalInfo=ref('')
 const aggregate=ref(true),launchChoice=ref('start')
@@ -1174,7 +1174,9 @@ onMounted(() => {
                   @click="open(s,p)"
                   :title="tags[p.root+'|'+s.dir]?.note||s.name" :style="{boxShadow:tags[p.root+'|'+s.dir]?.color?'inset 3px 0 '+tags[p.root+'|'+s.dir].color:''}"
                 >
-                  <i class="dot" :class="treePhase(p,s)" :title="labels[treePhase(p,s)]" /><i class="tech" v-if="layout.icons" :title="s.kind">{{tech(s)}}</i><span>{{stars.includes(p.root+'|'+s.dir)?'★ ':''}}{{ s.name }}</span
+                  <i class="dot" :class="treePhase(p,s)" :title="labels[treePhase(p,s)]" />
+                  <ServiceIcon v-if="layout.icons" :kind="s.kind" :command="s.manual?.command" />
+                  <span>{{stars.includes(p.root+'|'+s.dir)?'★ ':''}}{{ s.name }}</span
                   ><i v-if="health[p.root+'|'+s.dir]?.alerts.length" class="health-flag" :title="health[p.root+'|'+s.dir].alerts.map(a=>a.title+' · '+a.detail).join('；')"><Icon n="TriangleAlert"/></i><i v-if="sourceNote(serviceState(p,s))" class="source-flag" :title="sourceNote(serviceState(p,s))">{{serviceState(p,s)?.edits?'锁':serviceState(p,s)?.rebuilding?'编译':serviceState(p,s)?.build_error?'!':'改'}}</i><small class="end">{{ realPort(s,p) || '' }}</small>
                 </button>
                 <button class="more-service" title="服务操作" :aria-label="s.name+' 服务操作'" aria-haspopup="true"

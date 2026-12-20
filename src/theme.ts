@@ -56,6 +56,7 @@ watchEffect(() => {
   el.dataset.theme = theme.value
   const {side, surface, accent} = palette.value
   el.dataset.customDark = String(theme.value==='custom' && ink(surface)==='#ffffff')
+  el.dataset.customSideDark = String(theme.value==='custom' && ink(side)==='#ffffff')
   for (const [k,v] of Object.entries({side, surface, accent})) {
     el.style.setProperty('--custom-'+k, v)
     el.style.setProperty('--custom-'+k+'-ink', ink(v))

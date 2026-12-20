@@ -63,6 +63,10 @@
 :is([data-theme=sage],[data-theme=sakura]) :is(.modal input,.modal textarea,.hub input,.hub textarea,select,option) { background:var(--surface); }
 body, .quick { background:var(--surface); }
 aside { background:var(--side-bg); }
+:is([data-theme=default],[data-theme=midnight],[data-custom-side-dark=true]) aside {
+  --rust-filter: invert(1);
+  --java-filter: brightness(1.55);
+}
 .settings-section { border-color:var(--side-edge); }
 :is([data-theme=cloud],[data-theme=mist],[data-theme=sage],[data-theme=sakura]) aside {
   color:#263950;
