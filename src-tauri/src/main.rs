@@ -4,6 +4,7 @@ mod archive;
 mod desktop;
 mod folders;
 mod inspectors;
+mod jvm;
 mod live_java;
 mod local_listener;
 mod manager;

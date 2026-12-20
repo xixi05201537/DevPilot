@@ -129,7 +129,7 @@ onMounted(() => run('ports'))
   <h3>开发环境快照</h3>
   <small
     >{{ heads[root]?.branch || '未识别分支' }} ·
-    {{ p.profileConfig?.mode || '继承环境' }}　记录当前分支、环境名、组合名称和运行中的服务。</small
+    {{ p.profileConfig?.mode || '继承环境' }}</small
   >
   <button @click="snapshot">保存快照</button>
   <details v-for="t in local" :key="t.time">
@@ -154,8 +154,8 @@ onMounted(() => run('ports'))
       </button>
     </div>
   </details>
-  <h3>环境差异</h3>
-  <small>同一行字母相同代表值一致。仅比较已配置变量，不显示原值。</small>
+  <h3 v-if="diff.length">环境变量对比</h3>
+  <small v-if="diff.length">同一行字母相同表示值一致，* 表示有差异。</small>
   <table v-if="diff.length" class="env-diff">
     <thead>
       <tr>
@@ -172,9 +172,9 @@ onMounted(() => run('ports'))
       </tr>
     </tbody>
   </table>
-  <small v-else>尚未配置项目环境变量</small>
+
   <h3>本地中间件</h3>
-  <small>只检查 127.0.0.1 的 TCP 连接，不验证账号或业务健康。</small
+  <small>仅测试本机 TCP 连接。</small
   ><label v-for="(port, k, i) in ports"
     >{{ k }}<input type="number" min="1" max="65535" v-model.number="ports[k]" /><span
       v-if="checks[i]?.port === port"
@@ -190,7 +190,7 @@ onMounted(() => run('ports'))
       刷新
     </button>
   </div>
-  <small>排除已采样的托管进程。端口相同仅作提示，不能证明服务身份。</small
+  <small>已排除托管进程。同端口仅供参考。</small
   ><small v-if="checked">{{ external.length }} 条记录</small>
   <div class="external-list">
     <div class="bar proc" v-for="x in external">
@@ -202,7 +202,7 @@ onMounted(() => run('ports'))
   </div>
   <h3>团队配置 · .devpilot.json</h3>
   <small
-    >仅共享自动识别的相对服务标识、端口、堆大小和本项目自定义组合依赖。排除命令、路径配置、环境变量和跨项目组合。新建文件不会覆盖旧文件。</small
+    >仅共享自动识别的服务标识、端口、堆大小及项目内组合依赖，不覆盖已有文件。</small
   >
   <div class="bar">
     <button :disabled="busy" @click="run('save')">在项目目录新建配置</button

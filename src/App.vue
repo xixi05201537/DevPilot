@@ -11,6 +11,8 @@ import { display, logStyle, zoomWheel } from './logDisplay'
 import { utility,launchService,defaults,type Profile,type Policy,type Stats } from './runtime'
 import { chooseTheme,themes,setColor,channels } from './theme'
 import Hub from './Hub.vue'
+import HealthTip from './HealthTip.vue'
+import {useHealth} from './useHealth'
 import JvmMetrics from './JvmMetrics.vue'
 import {studio,plans,templates,policyFor,scopeKey} from './studio'
 import LaunchPanel from './LaunchPanel.vue'
@@ -211,9 +213,12 @@ const catalog = computed(()=>new Map(projects.value.flatMap(p=>p.services.map(s=
   const id=p.root+'|'+s.dir
   return [id,{p,s,id,title:p.name+' / '+s.name}] as const
 }))))
+const {entries:health,refresh:refreshJvm,inspect:inspectThreads}=useHealth(catalog,states,activeId,jvm)
 const merged = ref<{title:string;sources:Source[];history?:boolean}>()
 const approval=ref<any>()
 async function answerMcp(accept:boolean){if(!approval.value)return;const {request}=approval.value;approval.value=null;await invoke('group_reply',{request,error:accept?'':'用户拒绝操作'})}
+const tabsBar=ref<HTMLElement>()
+watch([activeId,tabsBar],()=>tabsBar.value?.querySelector('.current')?.scrollIntoView({block:'nearest',inline:'nearest'}),{flush:'post'})
 const tabs=ref<string[]>([])
 watch(activeId,(id)=>{if(id&&!tabs.value.includes(id))tabs.value=[...tabs.value,id].slice(-12)},{immediate:true})
 const openTabs=computed(()=>tabs.value.flatMap(id=>catalog.value.has(id)?[catalog.value.get(id)!]:[]))
@@ -291,13 +296,14 @@ const details = computed(() => {
   if(!s) return []
   const rows: [string,string | number][] = [
     [s.manual || s.dir === '@web' ? '启动命令' : '启动类', s.manual?.command || (s.dir === '@web' ? s.kind + ' run ' + s.class : s.class)],
-    ['进程 ID',status.value?.pid || '—']
   ]
+  if(status.value?.pid)rows.push(['PID',status.value.pid])
   if(status.value?.detected_port) rows.push(['自动识别端口',status.value.detected_port])
   else if(s.port)rows.push(['HTTP 端口',s.port])
   if(s.extra)rows.push(['XXL-JOB 端口',s.extra])
   for(const [name,port] of Object.entries(s.ports || {})) if(port)rows.push([name + ' 端口',port])
   if(s.manual) rows.push(['就绪判断',s.policy?.health ? s.policy.health.toUpperCase() + ' 健康检查' : s.manual.ready || '自动识别日志与端口'],['工作目录',root.value])
+  if(status.value?.startup_ms)rows.push(['上次启动',(status.value.startup_ms/1000).toFixed(1)+' 秒'])
   return rows
 })
 const info = computed(() =>
@@ -345,7 +351,7 @@ const stats = computed(() => [
 ])
 function points(nums: number[]) {
   const high = Math.max(1, ...nums)
-  return nums.map((n, i) => [(40 - nums.length + i) * 3, 40 - (36 * n) / high].join(',')).join(' ')
+  return nums.map((n, i) => [1 + 118 * i / Math.max(1, nums.length - 1), 38 - (32 * n) / high].join(',')).join(' ')
 }
 function conflicts(items: Service[]) {
   const map = new Map<number, string[]>()
@@ -1169,7 +1175,7 @@ onMounted(() => {
                   :title="tags[p.root+'|'+s.dir]?.note||s.name" :style="{boxShadow:tags[p.root+'|'+s.dir]?.color?'inset 3px 0 '+tags[p.root+'|'+s.dir].color:''}"
                 >
                   <i class="dot" :class="treePhase(p,s)" :title="labels[treePhase(p,s)]" /><i class="tech" v-if="layout.icons" :title="s.kind">{{tech(s)}}</i><span>{{stars.includes(p.root+'|'+s.dir)?'★ ':''}}{{ s.name }}</span
-                  ><i v-if="sourceNote(serviceState(p,s))" class="source-flag" :title="sourceNote(serviceState(p,s))">{{serviceState(p,s)?.edits?'锁':serviceState(p,s)?.rebuilding?'编译':serviceState(p,s)?.build_error?'!':'改'}}</i><small class="end">{{ realPort(s,p) || '' }}</small>
+                  ><i v-if="health[p.root+'|'+s.dir]?.alerts.length" class="health-flag" :title="health[p.root+'|'+s.dir].alerts.map(a=>a.title+' · '+a.detail).join('；')"><Icon n="TriangleAlert"/></i><i v-if="sourceNote(serviceState(p,s))" class="source-flag" :title="sourceNote(serviceState(p,s))">{{serviceState(p,s)?.edits?'锁':serviceState(p,s)?.rebuilding?'编译':serviceState(p,s)?.build_error?'!':'改'}}</i><small class="end">{{ realPort(s,p) || '' }}</small>
                 </button>
                 <button class="more-service" title="服务操作" :aria-label="s.name+' 服务操作'" aria-haspopup="true"
                   :aria-expanded="projectMenu?.p.root===p.root && projectMenu?.s?.dir===s.dir" @click="showMenu(p,$event,s)">
@@ -1187,21 +1193,29 @@ onMounted(() => {
     <Preferences ref="prefs" :visible="hub==='settings'" :current="root" :active-id="activeId" :inactive="!!modal||!!projectMenu||!!merged" :stars="stars" :projects="projects" @select="changeTarget" @save="persist" @restore="restore" @navigate="settingsPage"/>
     <Hub v-if="hub && hub!=='settings'" :inert="!!modal||!!projectMenu||!!merged" :tab="hub" :projects="projects" :states="states" :recent="recent" :stars="stars" :trend="trend" @close="hub=''" @tab-change="hub=$event" @open="openById" @star="star"/>
     <main v-else-if="!hub && project && selected" :inert="!!modal || !!projectMenu || !!merged">
-      <header>
+      <header :class="{'service-header':!batch}">
         <template v-if="batch">
           <Icon n="Boxes" /><b>批量管理</b><Icon n="ChevronRight" />
           <ProjectPicker :projects="projects" :current="project" @select="switchBatchProject" />
         </template>
-        <template v-else><Icon n="PanelsTopLeft" /><span>{{ project.name }}</span><Icon n="ChevronRight" /><b>{{ selected.name }}</b></template>
+        <template v-else>
+          <Icon n="PanelsTopLeft"/><span class="project-title" :title="project.name">{{project.name}}</span><Icon n="ChevronRight"/>
+          <div v-if="openTabs.length>1" ref="tabsBar" class="service-tabs">
+            <div v-for="t in openTabs" :key="t.id" :class="{current:t.id===activeId}">
+              <button @click="openById(t.id)" :title="t.title" :aria-pressed="t.id===activeId"><i class="dot" :class="states[t.id]?.phase"/><span>{{t.s.name}}</span></button>
+              <button title="关闭标签，不停止服务" :aria-label="'关闭 '+t.s.name+' 标签'" @click="closeTab(t.id)">×</button>
+            </div>
+          </div>
+          <b v-else>{{selected.name}}</b>
+        </template>
         <button v-if="!batch" class="favorite" :class="{pinned:stars.includes(activeId)}" title="收藏并置顶" @click="star(activeId)">{{stars.includes(activeId)?'★':'☆'}}</button>
         <label class="search end"
           ><Icon n="Search" /><input v-if="batch && batchTab==='groups'" placeholder="搜索组合或成员服务" v-model="groupSearch" /><input v-else placeholder="搜索服务、端口或启动类" v-model="search"
         /></label>
         <button title="重新扫描项目" @click="inspect(root)"><Icon n="RefreshCw" /></button>
       </header>
-      <div class="page">
+      <div class="page" :class="{'service-page':!batch}">
         <template v-if="!batch">
-          <div v-if="openTabs.length>1" class="service-tabs"><div v-for="t in openTabs" :key="t.id" :class="{current:t.id===activeId}"><button @click="openById(t.id)" :title="t.title"><i class="dot" :class="states[t.id]?.phase"/>{{t.s.name}}</button><button title="关闭标签，不停止服务" @click="closeTab(t.id)">×</button></div></div>
           <div class="bar quick-tools">
             <select aria-label="切换环境" :value="project.profileConfig?.mode||''" @change="changeProfile(($event.target as HTMLSelectElement).value)"><option value="">继承环境</option><option v-for="m in ['local','dev','test']" :key="m">{{m}}</option></select>
             <button class="ops-trigger" @click="ops='运行检查'" title="启动预检、资源与变更"><Icon n="Activity"/>运行检查{{branchChanges[root]?' •':''}}{{changedServices.length?' · '+changedServices.length:''}}</button>
@@ -1216,8 +1230,8 @@ onMounted(() => {
             <div class="logo"><Icon n="Box" /></div>
             <div class="name">
               <div class="bar">
-                <h1>{{ selected.name }}</h1>
-                <span class="tag" :class="phase(selected)" :title="phaseHint(phase(selected))" role="status"
+                <h1 :title="selected.name">{{ selected.name }}</h1>
+                <span class="tag" :class="phase(selected)" :title="[phaseHint(phase(selected)), status?.health].filter(Boolean).join(' · ')" role="status"
                   ><i class="dot" :class="phase(selected)" />{{ label(selected) }}{{status?.health?' · '+status.health:''}}</span
                 >
               </div>
@@ -1259,6 +1273,7 @@ onMounted(() => {
               <Icon n="Hammer" />{{status?.rebuilding?'正在编译':live(selected)?'编译并重启':'编译并启动'}}
             </button>
           </div>
+          <HealthTip v-if="health[activeId]?.alerts.length" :key="activeId+'|'+health[activeId].started" :alerts="health[activeId].alerts" :java="!selected.manual && selected.dir!=='@web'" @monitor="jvm=true" @process="ops='进程树'" @settings="prefs?.open('policy')"/>
           <div v-if="sourceNote(status)" class="bar source-note" role="status" :class="{failed:status?.build_error&&!status?.edits}">
             <Icon :n="status?.edits?'Pencil':status?.build_error?'TriangleAlert':status?.rebuilding?'Hammer':'RefreshCw'"/>
             <span :title="sourceNote(status)">{{sourceNote(status)}}</span>
@@ -1266,43 +1281,36 @@ onMounted(() => {
             <button v-else-if="!status?.rebuilding && phase(selected)!=='waiting' && !selected.manual && selected.dir!=='@web'" class="end" @click="act('build',[selected])">{{status?.build_error?'重新编译':'确认编译并重启'}}</button>
           </div>
           <template v-if="!display.compact || jvm">
-          <small v-if="status?.startup_ms||status?.last_failure" class="startup-note">上次启动 {{status.startup_ms? (status.startup_ms/1000).toFixed(1)+' 秒':'—'}}　{{status.last_failure?'最近失败 · '+status.last_failure:''}}</small>
+          <small v-if="status?.last_failure" class="startup-note" :title="status.last_failure">最近失败 · {{status.last_failure}}</small>
+          <div class="meta">
+            <div v-for="[k,v] in details" :key="k" :data-field="k" :title="k+' · '+v"><small>{{k}}</small><code>{{v}}</code></div>
+          </div>
           <div class="metrics" :style="layout.height?{height:'min('+layout.height+'px,35vh)'}:{}">
             <div v-for="stat in stats" :key="stat.n">
-              <div>
-                <small class="bar"><Icon :n="stat.n" />{{ stat.label }}</small
-                ><strong
-                  >{{ stat.value }} <em>{{ stat.unit }}</em></strong
-                >
+              <div class="reading">
+                <small class="bar"><Icon :n="stat.n" />{{ stat.label }}</small>
+                <strong>{{stat.value}}<em>{{stat.unit}}</em></strong>
               </div>
-              <svg v-if="stat.data.length > 1" viewBox="0 0 120 44" class="graph">
+              <svg v-if="stat.data.length>1 && status?.pid" viewBox="0 0 120 44" class="graph" aria-hidden="true">
                 <polyline
                   :points="points(stat.data)"
                   fill="none"
                   :stroke="stat.color"
                   stroke-width="2"
-                /></svg
-              ><Icon v-else n="Activity" />
+                /></svg>
+              <Icon v-else n="Activity"/>
             </div>
           </div>
           <div class="log-size" title="上下拖动调整监控区域，双击重置" @pointerdown.prevent="resize($event,false)" @dblclick="layout.height=0"></div>
-          <div class="meta" :style="{gridTemplateColumns:'minmax(0, 2.4fr) repeat(' + Math.min(4,details.length-1) + ', minmax(0,1fr))'}">
-            <div
-              v-for="[k, v] in details"
-              :key="String(k)"
-            >
-              <small>{{ k }}</small><code :title="String(v || '—')">{{ v || '—' }}</code>
-            </div>
-          </div>
           </template>
           <section v-if="jvm" class="service-jvm">
             <div class="bar"><Icon n="Activity"/><b>JVM 监控</b><small>{{selected.name}}</small></div>
-            <JvmMetrics :pid="phase(selected)==='building'?null:status?.pid" :jdk="project.jdk"/>
+            <JvmMetrics :state="health[activeId]" @refresh="refreshJvm(activeId)" @inspect="inspectThreads(activeId)"/>
           </section>
           <section v-else class="console" :class="{ max }">
             <div class="bar">
               <button v-if="!max" class="compact-log" :title="display.compact?'展开服务详情':'收起服务详情，扩大日志区'" :aria-expanded="!display.compact" @click="display.compact=!display.compact"><Icon :n="display.compact?'ChevronDown':'ChevronUp'"/></button>
-              <button title="日志分析 · 链路、分屏与统计" @click="lab=true"><Icon n="Layers"/></button><b>运行日志</b><span>{{ selected.name }}</span>
+              <button title="日志分析 · 链路、分屏与统计" @click="lab=true"><Icon n="Layers"/></button><b>运行日志</b><span v-if="max">{{ selected.name }}</span>
               <label class="search end"
                 ><Icon n="Search" /><input v-model="logFilter" placeholder="筛选日志"
               /></label>

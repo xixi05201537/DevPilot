@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {ref,computed} from 'vue'
+import {defaults as alertDefaults} from './health'
 import Environment from './Environment.vue'
 import {invoke} from '@tauri-apps/api/core'
 import {defaults,policy,type BasicProject,type BasicService} from './runtime'
@@ -10,6 +11,8 @@ const envBusy=ref(false)
 const java=computed(()=>!props.service?.manual && props.service?.dir!=='@web')
 const clone=<T,>(o:T):T=>JSON.parse(JSON.stringify(o))
 const settings=ref(clone(props.project?.profileConfig||defaults())),jdk=ref(props.project?.jdk||''),rule=ref(clone(props.service?.policy||policy(props.service?.port)))
+const alerts=ref({...alertDefaults,...rule.value.alerts})
+const alertFields=[['memory','进程内存 (MB)',1048576],['cpu','CPU (%)',65535],['heap','堆使用率 (%)',100],['threads','JVM 线程数',1000000],['full','Full GC 次数 / 分钟',10000],['gc','GC 耗时占比 (%)',100]] as const
 async function perform(fn:()=>Promise<void>){if(busy.value)return;busy.value=true;error.value=message.value='';try{await fn()}catch(e){error.value=String(e)}finally{busy.value=false}}
 async function choose(key:string){await perform(async()=>{const dir=await invoke<string|null>('choose_folder');if(!dir)return;if(key==='jdk')jdk.value=dir;else settings.value[key as 'node'|'maven']=dir})}
 function save(){
@@ -18,8 +21,8 @@ function save(){
  if(tab.value==='runtime' && props.project){
   for(const text of Object.values(settings.value.env))if(text.split(/\r?\n/).some(l=>l.trim()&&!/^[a-zA-Z_][a-zA-Z_0-9]*=/.test(l))){error.value='每行填写一个 NAME=value';return}
   props.project.profileConfig=clone(settings.value);props.project.jdk=jdk.value.trim()
- }else if(tab.value==='policy' && props.service){props.service.policy=clone(rule.value)}
- emit('save');message.value='已保存，下次启动生效。'
+ }else if(tab.value==='policy' && props.service){props.service.policy=clone({...rule.value,alerts:alerts.value})}
+ emit('save');message.value=tab.value==='policy'?'异常提示阈值已更新，其他策略下次启动生效。':'已保存，下次启动生效。'
 }
 
 </script>
@@ -48,6 +51,11 @@ function save(){
       <label>优雅关闭 · 本机 POST 路径（选填）<input v-model.trim="rule.graceful" placeholder="例如 /actuator/shutdown" /></label>
       <label v-if="rule.graceful">等待毫秒数（200–5000）<input type="number" min="200" max="5000" v-model.number="rule.grace_ms" placeholder="2000"/></label>
       <small>仅对属于该服务的本机 IPv4 监听端口发起请求。超时后结束进程树。</small>
+      <details class="health-settings"><summary>资源异常提示</summary>
+        <small>仅对当前服务生效。填 0 关闭该项。内存、CPU 和线程持续超限 10 秒后提示，GC 按最近 60 秒采样差值判断。不会自动重启。</small>
+        <label v-for="[k,title,max] of alertFields.slice(0,java?6:2)" :key="k">{{title}}<input type="number" min="0" :max="max" required :data-alert="k" v-model.number="alerts[k]"/></label>
+        <button type="button" @click="alerts={...alertDefaults}">恢复默认阈值</button>
+      </details>
       <button class="end primary">保存服务策略</button>
     </form>
 

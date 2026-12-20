@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder};
-fn command(bin: &str) -> Command {
+pub(crate) fn command(bin: &str) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(bin);
     #[cfg(windows)]
@@ -76,38 +76,6 @@ fn ports() -> Result<Vec<Value>, String> {
         }
     }
     Ok(rows)
-}
-fn jvm(home: &str, pid: u32) -> Result<Value, String> {
-    let tool = |n: &str| {
-        if home.is_empty() {
-            n.to_owned()
-        } else {
-            Path::new(home)
-                .join("bin")
-                .join(n)
-                .to_string_lossy()
-                .into_owned()
-        }
-    };
-    let data = output(command(&tool("jstat")).args(["-gc", &pid.to_string()]))?;
-    let mut lines = data.lines();
-    let keys = lines.next().ok_or("没有 GC 数据")?.split_whitespace();
-    let values = keys
-        .zip(lines.next().unwrap_or("").split_whitespace())
-        .collect::<std::collections::HashMap<_, _>>();
-    let get = |key: &str| {
-        values
-            .get(key)
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or_default()
-    };
-    let threads = output(command(&tool("jcmd")).args([&pid.to_string(), "Thread.print"]))?
-        .lines()
-        .filter(|s| s.starts_with('"'))
-        .count();
-    Ok(
-        json!({"heap":((get("S0U")+get("S1U")+get("EU")+get("OU"))/1024.).round(),"threads":threads,"young":get("YGC"),"full":get("FGC"),"seconds":get("GCT")}),
-    )
 }
 fn path(v: &str) -> Result<PathBuf, String> {
     let dir = PathBuf::from(v);
@@ -291,7 +259,8 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
                 json!({"head":head.trim(),"branch":result.lines().next().unwrap_or("").trim_start_matches("## ").split("...").next(),"changed":result.lines().skip(1).count()}),
             )
         }
-        "jvm" if pid > 4 => jvm(root, pid),
+        "jvm" if pid > 4 => crate::jvm::sample(root, pid, a["limits"] == true),
+        "jvm_threads" if pid > 4 => crate::jvm::inspect(root, pid),
         "save" | "load" | "peek" => {
             let target = path(root)?.join(if a["portable"] == true {
                 "DevPilot-sync.json"

@@ -32,7 +32,7 @@ export function assign(e: KeyboardEvent, name: string) {
 export function resize(e: PointerEvent, width: boolean) {
   const move = (p: PointerEvent) => {
     if (width) layout.value.width = Math.round(Math.max(190, Math.min(innerWidth * 0.38, p.clientX)))
-    else layout.value.height = Math.max(74, Math.min(innerHeight * 0.35, p.clientY - top))
+    else layout.value.height = Math.max(66, Math.min(innerHeight * 0.35, p.clientY - top))
   }
   const top = document.querySelector('.metrics')?.getBoundingClientRect().top || 0
   const end = () => {
