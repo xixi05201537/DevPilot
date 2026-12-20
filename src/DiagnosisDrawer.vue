@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import {ref,watch,nextTick} from 'vue'
-import {drawer,cancelReport} from './logDiagnosis'
+import {drawer,cancelReport,diagnose,reports} from './logDiagnosis'
 const emit=defineEmits<{configure:[id:string]}>()
+const question=ref('')
+function followup(){const d=drawer.value;if(!d||!question.value.trim())return;reports[d.id]=d;diagnose(d.id,d.title,'追问',d.sample.split('\n').map(text=>({text,kind:'out'})),false,question.value);question.value=''}
 const panel=ref<HTMLDialogElement>(),copyLabel=ref('复制结果')
 watch(drawer,async value=>{
  copyLabel.value='复制结果'
@@ -25,6 +27,7 @@ async function copy(){
    <p class="error" v-if="drawer.error">{{drawer.error}}</p>
    <div role="status" v-if="drawer.pending"><progress/> 正在分析日志…</div>
    <div v-else class="answer">{{drawer.answer}}</div>
+   <form v-if="drawer.answer" @submit.prevent="followup"><small>追问将发送当前脱敏日志、上次分析和问题</small><div class="bar"><input style="flex:1" v-model="question" maxlength="600" placeholder="继续追问"/><button class="primary" :disabled="!question.trim()">发送</button></div></form>
   </section>
  </dialog>
 </template>

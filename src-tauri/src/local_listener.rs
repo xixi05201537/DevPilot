@@ -47,6 +47,29 @@ impl AutoProbe {
     }
 }
 
+pub fn shutdown(tree: &Tree, port: u16, path: &str) -> bool {
+    if !path.starts_with('/') || path.starts_with("//") || path.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let owner = tree.membership();
+    let Some(rows) = listeners(port) else {
+        return false;
+    };
+    let mut local = rows
+        .iter()
+        .filter(|(a, _)| a.is_ipv4() && (a.is_unspecified() || a.is_loopback()))
+        .peekable();
+    if local.peek().is_none() || !local.all(|(_, pid)| owner(*pid)) {
+        return false;
+    }
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(700))
+        .build()
+        .and_then(|c| c.post(format!("http://127.0.0.1:{port}{path}")).send())
+        .is_ok_and(|r| r.status().is_success())
+}
 fn check(port: u16, belongs: &impl Fn(u32) -> bool) -> ResultState {
     let Some(rows) = listeners(port) else {
         return ResultState::Unavailable;

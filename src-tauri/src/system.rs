@@ -48,7 +48,7 @@ fn ports() -> Result<Vec<Value>, String> {
             Some((f.next()?, name))
         })
         .collect();
-    let data = output(command("netstat").args(["-ano", "-p", "tcp"]))?;
+    let data = output(command("netstat").args(["-ano"]))?;
     Ok(data
         .lines()
         .filter_map(|line| {
@@ -120,6 +120,78 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
     let root = a["root"].as_str().unwrap_or("");
     let pid = u32::try_from(a["pid"].as_u64().unwrap_or(0)).unwrap_or(0);
     match op {
+        "goto" => {
+            let base = path(root)?;
+            let file = a["file"].as_str().ok_or("缺少文件名")?;
+            let line = a["line"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n < 10_000_000)
+                .ok_or("无效行号")?;
+            if !file
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_.-$".contains(c))
+            {
+                return Err("文件名无效".into());
+            }
+            fn find(p: &Path, file: &str, v: &mut Vec<PathBuf>, depth: usize) {
+                if depth > 25 || v.len() > 1 {
+                    return;
+                }
+                for item in fs::read_dir(p).into_iter().flatten().flatten() {
+                    let Ok(ty) = item.file_type() else { continue };
+                    let name = item.file_name();
+                    if ty.is_dir()
+                        && !matches!(
+                            name.to_str(),
+                            Some(
+                                ".git"
+                                    | "node_modules"
+                                    | "build"
+                                    | "target"
+                                    | "dist"
+                                    | ".gradle"
+                                    | ".venv"
+                            )
+                        )
+                    {
+                        find(&item.path(), file, v, depth + 1)
+                    } else if ty.is_file() && name == file {
+                        v.push(item.path())
+                    }
+                }
+            }
+            let mut found = vec![];
+            find(&base, file, &mut found, 0);
+            let [src] = found.as_slice() else {
+                return Err("未找到唯一源码文件，请核对文件名".into());
+            };
+            let src = dunce::canonicalize(src).map_err(|e| e.to_string())?;
+            if !src.starts_with(dunce::canonicalize(&base).map_err(|e| e.to_string())?) {
+                return Err("文件不在项目中".into());
+            }
+            let target = format!("{}:{line}", src.display());
+            #[cfg(windows)]
+            let mut c = {
+                if target.contains(['&', '|', '%', '^', '!', '<', '>']) {
+                    return Err("路径含特殊字符".into());
+                }
+                command("code.cmd")
+            };
+            #[cfg(not(windows))]
+            let mut c = command(
+                if Path::new("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
+                    .is_file()
+                {
+                    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+                } else {
+                    "code"
+                },
+            );
+            c.args(["--goto", &target])
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
         "ports" => Ok(json!(ports()?)),
         "terminate" => {
             if pid <= 4
@@ -136,6 +208,69 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
             output(command("kill").args(["-TERM", &pid.to_string()]))?;
             Ok(Value::Null)
         }
+        "team_save" | "team_load" => {
+            let file = path(root)?.join(".devpilot.json");
+            if op == "team_save" {
+                let data = serde_json::to_vec_pretty(&a["config"]).map_err(|e| e.to_string())?;
+                if data.len() > 262144 {
+                    return Err("配置超过 256 KB".into());
+                }
+                let mut f = fs::File::create_new(file)
+                    .map_err(|e| format!("无法新建 .devpilot.json，已有文件不会覆盖 · {e}"))?;
+                f.write_all(&data).map_err(|e| e.to_string())?;
+                return Ok(Value::Null);
+            }
+            let meta = fs::symlink_metadata(&file).map_err(|_| "项目下未找到 .devpilot.json")?;
+            if !meta.is_file() || meta.len() > 262144 {
+                return Err("仅支持 256 KB 以内的普通配置文件".into());
+            }
+            use std::io::Read;
+            let f = fs::File::open(file).map_err(|e| e.to_string())?;
+            serde_json::from_reader(f.take(262145)).map_err(|e| e.to_string())
+        }
+        "local_check" => {
+            let ports = a["ports"].as_array().ok_or("缺少端口")?;
+            let mut results = vec![];
+            for v in ports.iter().take(8) {
+                let port = u16::try_from(v.as_u64().unwrap_or_default())
+                    .ok()
+                    .filter(|x| *x > 0)
+                    .ok_or("端口必须为 1 到 65535")?;
+                let start = std::time::Instant::now();
+                let ok = std::net::TcpStream::connect_timeout(
+                    &([127, 0, 0, 1], port).into(),
+                    std::time::Duration::from_millis(350),
+                )
+                .is_ok();
+                results.push(json!({"ok":ok,"ms":start.elapsed().as_millis(),"port":port}));
+            }
+            Ok(json!(results))
+        }
+        "git_diff" => {
+            let dir = path(root)?;
+            let hash = |k: &str| {
+                a[k].as_str()
+                    .filter(|s| {
+                        matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .ok_or("无效版本号")
+            };
+            let result = output(command("git").current_dir(dir).args([
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--relative",
+                "-z",
+                hash("from")?,
+                hash("to")?,
+                "--",
+                ".",
+            ]))?;
+            Ok(json!(result
+                .split_terminator(char::from(0))
+                .take(2000)
+                .collect::<Vec<_>>()))
+        }
         "git" => {
             let dir = path(root)?;
             let result = output(command("git").current_dir(dir).args([
@@ -145,8 +280,15 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
                 "--branch",
                 "-uno",
             ]))?;
+            let head =
+                output(
+                    command("git")
+                        .current_dir(root)
+                        .args(["rev-parse", "--verify", "HEAD"]),
+                )
+                .unwrap_or_default();
             Ok(
-                json!({"branch":result.lines().next().unwrap_or("").trim_start_matches("## ").split("...").next(),"changed":result.lines().skip(1).count()}),
+                json!({"head":head.trim(),"branch":result.lines().next().unwrap_or("").trim_start_matches("## ").split("...").next(),"changed":result.lines().skip(1).count()}),
             )
         }
         "jvm" if pid > 4 => jvm(root, pid),

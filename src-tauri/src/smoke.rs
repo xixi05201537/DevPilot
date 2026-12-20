@@ -95,7 +95,7 @@ pub fn mini_check(app: AppHandle) -> Result<(), String> {
 pub async fn probe(app: AppHandle, stage: String) -> Result<(), String> {
     if matches!(
         stage.as_str(),
-        "broken" | "repair" | "change_again" | "source"
+        "crash" | "uncrash" | "broken" | "repair" | "change_again" | "source"
     ) {
         let file = report()
             .parent()
@@ -103,6 +103,14 @@ pub async fn probe(app: AppHandle, stage: String) -> Result<(), String> {
             .join("alpha/src/main/java/DemoApplication.java");
         let code = fs::read_to_string(&file).map_err(|e| e.to_string())?;
         let next = match stage.as_str() {
+            "crash" => code.replace(
+                r#"System.out.println("Starting DemoApplication");"#,
+                r#"if(System.currentTimeMillis()>0) throw new RuntimeException("INTENTIONAL");"#,
+            ),
+            "uncrash" => code.replace(
+                r#"if(System.currentTimeMillis()>0) throw new RuntimeException("INTENTIONAL");"#,
+                r#"System.out.println("Starting DemoApplication");"#,
+            ),
             "broken" => format!("{code}\nBROKEN_JAVA\n"),
             "repair" => code
                 .replace("BROKEN_JAVA", "// repaired")
@@ -221,7 +229,7 @@ fn test_mcp(stage: &str) -> Result<(), Box<dyn std::error::Error>> {
             "",
             200,
         )?;
-        if tools["tools"].as_array().map(Vec::len) != Some(15) {
+        if tools["tools"].as_array().map(Vec::len) != Some(19) {
             return Err("tool discovery failed".into());
         }
         if call("list_directory", json!({"project":root,"path":"../"}))?["isError"] != true {
@@ -276,6 +284,13 @@ fn test_mcp(stage: &str) -> Result<(), Box<dyn std::error::Error>> {
             .contains(&before.to_string())
         {
             return Err("logs missing".into());
+        }
+        if call("wait_ready", args.clone())?["structuredContent"]["ready"] != true
+            || call("verify_services", json!({"project":root}))?["structuredContent"]["services"]
+                .as_array()
+                .is_none()
+        {
+            return Err("Batch readiness missing".into());
         }
         let first = call("begin_edit", args.clone())?["structuredContent"]["task"].clone();
         let second = call("begin_edit", args.clone())?["structuredContent"]["task"].clone();

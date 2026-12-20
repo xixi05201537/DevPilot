@@ -404,7 +404,8 @@ fn permission(projects: &[Project], name: &str, args: &Value) -> Result<bool, St
     }
     let category = match name {
         "read_logs" | "analyze_logs" => "logs",
-        "list_directory" => "files",
+        "list_directory" | "change_impact" => "files",
+        "validate_build" => "control",
         "begin_edit" | "end_edit" | "start_service" | "stop_service" | "restart_service"
         | "control_group" => "control",
         "create_group" | "edit_group" | "delete_group" => "edit",
@@ -509,6 +510,27 @@ fn rpc(data: Value, ctx: &Context) -> Option<Value> {
                 let approved = guard.as_ref().ok_or("授权已撤销")?;
                 if serde_json::to_value(approved).ok() != snapshot {
                     return Err("项目或授权已变化，请重试".into());
+                }
+                if name == "wait_ready" {
+                    drop(guard);
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_secs(
+                            args["timeout"].as_u64().unwrap_or(25).clamp(1, 60),
+                        );
+                    loop {
+                        let access = ctx.access.read().unwrap();
+                        let current = access.as_ref().ok_or("授权已撤销")?;
+                        if serde_json::to_value(current).ok() != snapshot {
+                            return Err("授权或项目已变化".into());
+                        }
+                        let mut result = tools::call(name, &args, current, &ctx.manager)?;
+                        drop(access);
+                        if result["done"] == true || std::time::Instant::now() >= deadline {
+                            result["timed_out"] = json!(result["done"] != true);
+                            return Ok(result);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(450));
+                    }
                 }
                 if matches!(name, "create_group" | "edit_group" | "delete_group") {
                     let granted = approved.clone();

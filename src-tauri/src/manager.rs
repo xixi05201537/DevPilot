@@ -151,6 +151,33 @@ func main() {
         assert!(manager.slots[&id].failure.contains("端口冲突"));
     }
     #[test]
+    fn queued_service_can_be_cancelled_without_running() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "root": std::env::temp_dir(), "jdk":"", "args":[],
+            "service": {"dir":"@manual/queued", "name":"queued", "module":"", "kind":"manual",
+                "class":"", "profile":"", "manual":{"command":"exit 0","ready":""}}
+        }))
+        .unwrap();
+        let mut manager = Manager::default();
+        manager.parallel = 1;
+        manager
+            .slots
+            .entry("in-progress".to_string())
+            .or_default()
+            .state
+            .phase = "starting".into();
+        let id = spec.id();
+        manager.action(spec.clone(), "start").unwrap();
+        assert!(manager.snapshot(String::new(), 0).0[&id].queued);
+        assert!(manager.action(spec.clone(), "restart").is_err());
+        assert!(manager.begin_edit(&id).is_err());
+        manager.action(spec, "stop").unwrap();
+        manager.slots.remove("in-progress");
+        manager.tick();
+        assert!(manager.queue.is_empty() && manager.slots[&id].proc.is_none());
+        assert_eq!(manager.slots[&id].state.phase, "stopped");
+    }
+    #[test]
     fn crash_retries_have_a_limit_and_can_be_cancelled() {
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "root": std::env::temp_dir(), "jdk":"", "args":[],
@@ -355,6 +382,15 @@ impl Spec {
                 cmd.env("JAVA_HOME", &self.jdk);
             }
         }
+        if rt.offline {
+            if task == Task::Build {
+                cmd.arg(if s.kind == "Maven" { "-o" } else { "--offline" });
+            }
+            cmd.env("npm_config_offline", "true")
+                .env("YARN_ENABLE_NETWORK", "0")
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("GOPROXY", "off");
+        }
         rt.prepare(&mut cmd, &self.jdk)?;
         crate::studio::inject(&mut cmd, &self.root, &rt)?;
         if cmd.get_current_dir().is_none() {
@@ -447,6 +483,8 @@ impl Logs {
 #[derive(Default, Clone, Serialize)]
 pub struct Status {
     pub edits: usize,
+    pub tasks: Vec<(String, i64)>,
+    pub validation: String,
     pub changed: bool,
     pub rebuilding: bool,
     pub build_error: String,
@@ -458,6 +496,10 @@ pub struct Status {
     pub health: String,
     pub detected_port: Option<u16>,
     pub startup_ms: u64,
+    pub processes: Vec<crate::resources::Process>,
+    pub changes: Vec<String>,
+    pub queued: bool,
+    pub available_mb: u64,
     pub last_failure: String,
     pub hint: String,
     pub started: i64,
@@ -471,7 +513,8 @@ struct Compilation {
 }
 struct Running {
     child: Child,
-    _image: Option<Image>,
+    launch_cmd: Command,
+    image: Option<Image>,
     watch: Option<Watch>,
     tree: Tree,
     since: Instant,
@@ -486,10 +529,13 @@ struct Running {
 struct Slot {
     proc: Option<Running>,
     build: Option<Compilation>,
-    edits: std::collections::HashSet<String>,
+    edits: HashMap<String, (String, i64)>,
+    validating: bool,
     retry: Option<(Instant, Spec)>,
     retry_input: Option<String>,
     attempts: u8,
+    log_start: u64,
+    fallback: Option<(Spec, Command, Image, Watch)>,
     last_startup: u64,
     failure: String,
     crashes: VecDeque<Instant>,
@@ -527,6 +573,7 @@ impl Slot {
         baseline: Option<String>,
         input: Option<String>,
     ) -> Result<(), String> {
+        self.log_start = LOG_SEQ.load(Ordering::SeqCst);
         self.logs.add("system", &msg);
         let (mut child, tree) = Tree::launch(&mut cmd).map_err(|e| {
             format!(
@@ -590,7 +637,8 @@ impl Slot {
         };
         self.proc = Some(Running {
             watch: baseline.map(|s| Watch::new(&spec, s)),
-            _image: image,
+            image,
+            launch_cmd: cmd,
             probe,
             automatic: None,
             child,
@@ -604,6 +652,7 @@ impl Slot {
         Ok(())
     }
     fn stop(&mut self) -> Result<(), String> {
+        self.fallback = None;
         if let Some(b) = &mut self.build {
             b.tree.stop(&mut b.child).map_err(|e| e.to_string())?;
             self.logs.add("system", "已取消编译");
@@ -612,6 +661,28 @@ impl Slot {
         self.retry = None;
         self.attempts = 0;
         if let Some(p) = &mut self.proc {
+            let rt = p.spec.rt();
+            if !rt.graceful.is_empty() && p.task == Task::Run {
+                if let Some(port) = self
+                    .state
+                    .detected_port
+                    .or(p.spec.service.port)
+                    .or_else(|| (rt.port > 0).then_some(rt.port))
+                {
+                    if crate::local_listener::shutdown(&p.tree, port, &rt.graceful) {
+                        let until = Instant::now()
+                            + Duration::from_millis(if rt.grace_ms == 0 {
+                                2000
+                            } else {
+                                rt.grace_ms.clamp(200, 5000)
+                            });
+                        while Instant::now() < until && p.child.try_wait().ok().flatten().is_none()
+                        {
+                            thread::sleep(Duration::from_millis(40));
+                        }
+                    }
+                }
+            }
             p.tree.stop(&mut p.child).map_err(|e| e.to_string())?;
             self.logs.add(
                 "system",
@@ -656,7 +727,20 @@ impl Slot {
             return Err("编译期间源码再次变化，已取消切换，请确认后重新编译".into());
         }
         self.logs.add("system", "编译成功，准备启动新版本");
+        let backup = if self.state.phase == "running" {
+            self.proc.as_mut().and_then(|p| {
+                Some((
+                    p.spec.clone(),
+                    std::mem::replace(&mut p.launch_cmd, Command::new("java")),
+                    p.image.take()?,
+                    p.watch.take()?,
+                ))
+            })
+        } else {
+            None
+        };
         self.stop()?;
+        self.fallback = backup;
         if occupied_port(&spec).is_some() {
             self.state.phase = "retrying".into();
             self.logs.add("system", "等待端口释放，1 秒后重检");
@@ -665,6 +749,26 @@ impl Slot {
             return Ok(());
         }
         self.launch(spec, Task::Run, cmd, msg, image, Some(baseline), None)
+    }
+    fn recover(&mut self, reason: String) {
+        let Some((spec, mut cmd, image, watch)) = self.fallback.take() else {
+            return;
+        };
+        if let Err(e) = self.stop() {
+            self.fail(&e);
+            return;
+        }
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null());
+        let msg = format!("{reason}，正在恢复上一次可用的运行副本");
+        if let Err(e) = self.launch(spec, Task::Run, cmd, msg, Some(image), None, None) {
+            self.fail(&format!("回滚失败 · {e}"));
+            return;
+        }
+        self.proc.as_mut().unwrap().watch = Some(watch);
+        self.failure = reason.clone();
+        self.state.build_error = format!("{reason} · 已回滚到原服务，请检查就绪状态");
     }
     fn update_build(&mut self) {
         let Some(b) = &mut self.build else { return };
@@ -675,7 +779,22 @@ impl Slot {
             Ok(None) => return,
             Ok(Some(code)) => {
                 let build = self.build.take().unwrap();
-                if code.success() {
+                if self.validating {
+                    self.validating = false;
+                    if code.success() && source_id(&build.spec, false) == build.input {
+                        if self.proc.is_none() {
+                            self.state = Status {
+                                phase: "stopped".into(),
+                                ..Default::default()
+                            }
+                        }
+                        self.state.validation = "passed".into();
+                        self.logs.add("system", "编译验证通过，未切换服务");
+                        return;
+                    }
+                    self.state.validation = "failed".into();
+                    Err(format!("编译验证失败或源码再次更改 · {code}"))
+                } else if code.success() {
                     self.promote(build)
                 } else {
                     Err(format!("编译失败 · {code}"))
@@ -693,11 +812,25 @@ impl Slot {
                 e
             };
             self.fail(&reason);
+            if self.state.validation.is_empty()
+                && !self.validating
+                && reason.starts_with("编译验证")
+            {
+                self.state.validation = "failed".into()
+            }
             self.state.build_error = reason;
         }
     }
     fn update(&mut self) {
         self.update_build();
+        if self.fallback.is_some()
+            && self.retry.is_none()
+            && (self.proc.is_none()
+                || matches!(self.state.phase.as_str(), "failed" | "unconfirmed"))
+        {
+            self.recover("新版本启动失败或超时".into());
+            return;
+        }
         let Some(p) = &mut self.proc else { return };
         match p.child.try_wait() {
             Ok(Some(code)) => {
@@ -713,6 +846,10 @@ impl Slot {
                     phase: "stopped".into(),
                     ..Default::default()
                 };
+                if self.fallback.is_some() {
+                    self.recover(format!("新版本在就绪前退出 · {code}"));
+                    return;
+                }
                 if !code.success() {
                     if spec.service.dir.starts_with("@manual/auto-")
                         && matches!(code.code(), Some(9009 | 127 | 1))
@@ -811,6 +948,9 @@ impl Slot {
                         self.state.detected_port = None;
                         self.state.health.clear();
                     }
+                    if phase == "running" {
+                        self.fallback = None;
+                    }
                     if phase == "running" && self.state.startup_ms == 0 {
                         self.last_startup = p.since.elapsed().as_millis() as u64;
                         self.state.startup_ms = self.last_startup;
@@ -831,7 +971,16 @@ impl Slot {
                 if p.prev
                     .is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(950))
                 {
-                    if let Some((memory, cpu)) = Tree::metrics(&p.child) {
+                    let mut tree = crate::resources::tree(p.child.id());
+                    if let Some(b) = &self.build {
+                        tree.extend(crate::resources::tree(b.child.id()));
+                    }
+                    if !tree.is_empty() {
+                        self.state.memory = Some(tree.iter().map(|p| p.memory).sum());
+                        self.state.cpu = Some(tree.iter().map(|p| p.cpu).sum());
+                        self.state.processes = tree;
+                        p.prev = Some((Instant::now(), 0.));
+                    } else if let Some((memory, cpu)) = Tree::metrics(&p.child) {
                         self.state.memory = Some(memory);
                         if let Some((time, prev)) = p.prev {
                             let ratio = (cpu - prev).max(0.) / time.elapsed().as_secs_f64();
@@ -880,14 +1029,28 @@ pub struct Manager {
     pub archive: Option<crate::archive::Archive>,
     slots: HashMap<String, Slot>,
     closing: bool,
+    queue: VecDeque<(Spec, String, Option<String>, bool)>,
+    pub parallel: usize,
+    pub builds: usize,
+    pub budget: u64,
 }
 impl Manager {
+    #[cfg(test)]
     pub fn begin_edit(&mut self, id: &str) -> Result<String, String> {
-        if self.closing || self.waiting.contains_key(id) {
+        self.register_edit(id, "MCP")
+    }
+    pub fn register_edit(&mut self, id: &str, agent: &str) -> Result<String, String> {
+        if self.closing
+            || self.waiting.contains_key(id)
+            || self.queue.iter().any(|x| x.0.id() == id)
+        {
             return Err("正在退出或等待依赖，暂时无法锁定".into());
         }
         let slot = self.slots.entry(id.to_owned()).or_default();
-        if slot.build.is_some() || slot.proc.as_ref().is_some_and(|p| p.task == Task::Install) {
+        if slot.fallback.is_some()
+            || slot.build.is_some()
+            || slot.proc.as_ref().is_some_and(|p| p.task == Task::Install)
+        {
             return Err("正在编译或安装依赖，请稍后登记编辑".into());
         }
         let mut bytes = [0u8; 16];
@@ -897,7 +1060,13 @@ impl Manager {
             slot.state.phase = "stopped".into();
             slot.logs.add("system", "已取消排队重启");
         }
-        slot.edits.insert(task.clone());
+        slot.edits.insert(
+            task.clone(),
+            (
+                agent.chars().filter(|c| !c.is_control()).take(64).collect(),
+                chrono::Utc::now().timestamp_millis(),
+            ),
+        );
         slot.logs
             .add("system", "MCP 已登记编辑任务，暂停启动和重启");
         Ok(task)
@@ -905,7 +1074,7 @@ impl Manager {
     pub fn end_edit(&mut self, id: &str, task: Option<&str>) -> Result<usize, String> {
         let slot = self.slots.get_mut(id).ok_or("找不到编辑任务")?;
         if let Some(task) = task {
-            if !slot.edits.remove(task) {
+            if slot.edits.remove(task).is_none() {
                 return Err("编辑任务不存在或已结束".into());
             }
         } else {
@@ -933,11 +1102,40 @@ impl Manager {
         }
         Ok(())
     }
+    fn capacity(&self, spec: &Spec, build: bool) -> bool {
+        let free = crate::resources::free();
+        let used: u64 = self.slots.values().filter_map(|s| s.state.memory).sum();
+        let starts = self
+            .slots
+            .values()
+            .filter(|s| s.build.is_some() || s.state.phase == "starting")
+            .count();
+        let builds = self
+            .slots
+            .values()
+            .filter_map(|s| s.build.as_ref())
+            .collect::<Vec<_>>();
+        if build
+            && (builds.len() >= self.builds.max(1)
+                || builds.iter().any(|b| b.spec.root == spec.root))
+        {
+            return false;
+        }
+        let max = if self.parallel == 0 { 3 } else { self.parallel };
+        let tight = (free > 0 && free < 2048)
+            || (self.budget > 0 && used + spec.service.heap.unwrap_or(512) as u64 > self.budget);
+        starts < if tight { 1 } else { max }
+    }
     pub fn action(&mut self, spec: Spec, op: &str) -> Result<(), String> {
         if self.closing {
             return Err("正在退出".into());
         }
         let id = spec.id();
+        if op == "stop" {
+            self.queue.retain(|x| x.0.id() != id);
+        } else if self.queue.iter().any(|x| x.0.id() == id) {
+            return Err("该服务正在排队".into());
+        }
         if op != "stop" {
             self.check_edit(&id)?;
         }
@@ -999,10 +1197,25 @@ impl Manager {
                 }
             }
             "start" => Task::Run,
-            "build" if !web && spec.service.manual.is_none() => Task::Build,
+            "build" | "validate" if !web && spec.service.manual.is_none() => Task::Build,
             "install" if web => Task::Install,
             _ => return Err("该项目不支持此操作".into()),
         };
+        if op == "start" && slot.proc.as_ref().is_some_and(|p| p.task == Task::Run) {
+            return Ok(());
+        }
+        if slot.build.is_some() || slot.fallback.is_some() {
+            return Err("正在编译或验证新版本，请稍后重试".into());
+        }
+        if task != Task::Install && !self.capacity(&spec, task == Task::Build) {
+            let input = spec.java().then(|| source_id(&spec, true));
+            let slot = self.slots.get_mut(&id).unwrap();
+            slot.logs.add("system", "已排队 · 等待编译或启动名额");
+            self.queue
+                .push_back((spec, op.into(), input, task == Task::Build));
+            return Ok(());
+        }
+        let slot = self.slots.get_mut(&id).unwrap();
         if let Some(p) = &slot.proc {
             if p.task == Task::Install {
                 return Err("正在安装依赖，请等安装完成后再启动".into());
@@ -1030,7 +1243,11 @@ impl Manager {
             slot.retry = Some((Instant::now() + Duration::from_secs(1), spec));
             return Ok(());
         }
+        slot.validating = op == "validate";
         let result = slot.start(spec, task);
+        if slot.validating {
+            slot.state.validation = if result.is_ok() { "checking" } else { "failed" }.into()
+        }
         if let Err(e) = &result {
             slot.fail(e);
             if task == Task::Build {
@@ -1067,6 +1284,14 @@ impl Manager {
                     .is_some_and(|s| s.state.phase == "installing")
                 {
                     return Err(format!("{} 正在安装依赖", spec.service.name));
+                }
+                if self.queue.iter().any(|x| x.0.id() == ids[i])
+                    || self
+                        .slots
+                        .get(&ids[i])
+                        .is_some_and(|s| s.fallback.is_some())
+                {
+                    return Err(format!("{} 已排队或正在验证新版", spec.service.name));
                 }
                 if self.waiting.contains_key(&ids[i]) {
                     return Err(format!("{} 已在等待依赖", spec.service.name));
@@ -1178,6 +1403,7 @@ impl Manager {
             let mut error = None;
             for dep in &w.needs {
                 if self.waiting.contains_key(dep)
+                    || self.queue.iter().any(|x| x.0.id() == *dep)
                     || self.slots.get(dep).is_some_and(|s| s.build.is_some())
                 {
                     ready = false;
@@ -1238,6 +1464,26 @@ impl Manager {
         for slot in self.slots.values_mut() {
             slot.update()
         }
+        for _ in 0..self.queue.len() {
+            let Some((spec, op, input, build)) = self.queue.pop_front() else {
+                break;
+            };
+            if !self.capacity(&spec, build) {
+                self.queue.push_back((spec, op, input, build));
+                continue;
+            }
+            let id = spec.id();
+            let result = if input.is_some_and(|s| s != source_id(&spec, true)) {
+                Err("排队期间源码发生变化，请重新确认".into())
+            } else {
+                self.action(spec, &op)
+            };
+            if let Err(e) = result {
+                let s = self.slots.get_mut(&id).unwrap();
+                s.fail(&e);
+                s.state.build_error = e;
+            }
+        }
         let mut jobs = vec![];
         for slot in self.slots.values_mut() {
             if slot
@@ -1252,6 +1498,12 @@ impl Manager {
                     .is_some_and(|input| source_id(&spec, true) != input)
                 {
                     slot.fail("等待重启时源码有变化，请手动确认重启");
+                    continue;
+                }
+                if slot.fallback.is_some() {
+                    if let Err(e) = slot.start(spec, Task::Run) {
+                        slot.recover(e)
+                    }
                     continue;
                 }
                 jobs.push((spec, slot.attempts));
@@ -1270,6 +1522,23 @@ impl Manager {
             }
         }
         self.advance();
+    }
+    pub fn recent_errors(&self, id: &str) -> Vec<String> {
+        let Some(slot) = self.slots.get(id) else {
+            return vec![];
+        };
+        let buffer = slot.logs.0.lock().unwrap();
+        let mut rows: Vec<_> = buffer
+            .lines
+            .iter()
+            .rev()
+            .take_while(|x| x.seq > slot.log_start)
+            .filter(|x| x.kind == "err" || x.text.contains("ERROR") || x.text.contains("Exception"))
+            .take(4)
+            .map(|x| x.text.clone())
+            .collect();
+        rows.reverse();
+        rows
     }
     pub fn merged_logs(&self, ids: &[String], after: u64) -> Vec<(String, Line)> {
         // Take a high-water mark before reading individual buffers. New writes belong to the next poll.
@@ -1317,14 +1586,23 @@ impl Manager {
                 .map(|(k, s)| {
                     let mut st = s.state.clone();
                     st.startup_ms = s.last_startup;
+                    st.available_mb = crate::resources::free();
+                    st.changes = s
+                        .proc
+                        .as_ref()
+                        .and_then(|p| p.watch.as_ref())
+                        .map(Watch::changes)
+                        .unwrap_or_default();
                     st.edits = s.edits.len();
+                    st.tasks = s.edits.values().cloned().collect();
                     st.changed = s
                         .proc
                         .as_ref()
                         .and_then(|p| p.watch.as_ref())
                         .is_some_and(Watch::dirty);
                     st.rebuilding = s.build.is_some() && s.proc.is_some();
-                    if self.waiting.contains_key(k) {
+                    st.queued = self.queue.iter().any(|x| x.0.id() == *k);
+                    if st.queued || self.waiting.contains_key(k) {
                         st.phase = "waiting".into();
                     }
                     st.last_failure = s.failure.clone();
@@ -1341,6 +1619,7 @@ impl Manager {
     ) -> Result<(), String> {
         if self.closing
             || !self.waiting.is_empty()
+            || !self.queue.is_empty()
             || self.slots.values().any(|s| {
                 s.proc.is_some() || s.retry.is_some() || s.build.is_some() || !s.edits.is_empty()
             })
@@ -1354,6 +1633,7 @@ impl Manager {
     pub fn shutdown(&mut self) {
         self.closing = true;
         self.waiting.clear();
+        self.queue.clear();
         for s in self.slots.values_mut() {
             let _ = s.stop();
         }

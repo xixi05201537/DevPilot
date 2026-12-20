@@ -183,7 +183,7 @@ aside .caption {
   user-select: none;
   -webkit-user-select: none;
 }
-.tree [data-sort] { cursor: grab; position: relative; touch-action: none; }
+aside{position:relative}.side-size{position:absolute;right:-3px;top:0;width:7px;height:100%;cursor:col-resize;z-index:2;touch-action:none}.log-size{height:7px;flex:none;cursor:row-resize;touch-action:none}.side-size:hover,.log-size:hover{background:#19bc9c55}.service-tabs,.service-tabs>div{display:flex;align-items:center;gap:2px}.service-tabs{flex:none;overflow:auto;padding:5px 0;scrollbar-width:thin}.service-tabs>div{flex:none;border-radius:7px;border:1px solid var(--line)}.service-tabs .current{background:var(--tint);color:var(--accent-text)}.service-tabs button{height:27px;font-size:12px;padding:0 8px;max-width:185px;overflow:hidden;white-space:nowrap}.tech{font-size:10px;font-style:normal;line-height:16px;min-width:17px;border-radius:4px;text-align:center;background:#8598b229;color:inherit;font-weight:650}.tree .service{gap:6px}.tree [data-sort] { cursor: grab; position: relative; touch-action: none; }
 .tree.sorting, .tree.sorting button { cursor: grabbing; }
 .tree .moving { opacity: .48; }
 .tree .insert-top { box-shadow: inset 0 2px #54dcc0; }
@@ -962,7 +962,7 @@ form p {
   .group-actions .icon {display:none;}
 }
 
-.quick-tools {gap:4px;min-height:36px;border-bottom:1px solid var(--line);padding-bottom:7px;}
+.quick-tools {overflow-x:auto;scrollbar-width:thin;flex:none;gap:4px;min-height:36px;border-bottom:1px solid var(--line);padding-bottom:7px;}
 .quick-tools button,.quick-tools select {font-size:13px;padding:0 8px;min-height:31px;}
 .quick-tools select {background:var(--tint);color:var(--accent-text);border-color:var(--line);font-weight:600;}
 .branch {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-inline:6px;}

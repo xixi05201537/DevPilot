@@ -24,9 +24,13 @@ pub fn definitions() -> Value {
  ("delete_group","删除自定义组合，保留所有服务和项目文件。","project group"),
  ("start_service","按桌面配置启动服务，已有进程时跳过。Maven 缺少主类或运行依赖时会自动编译。用 service_status 跟进 building、starting 或 active 状态。","project service"),
  ("stop_service","停止 DevPilot 托管的指定服务。Windows 会强制结束进程树。","project service"),
- ("begin_edit","修改服务源码前登记编辑任务，返回 task。锁定期间禁止启动、编译和重启。每个受影响服务都需登记。","project service"),
+ ("begin_edit","修改服务源码前登记编辑任务，返回 task。锁定期间禁止启动、编译和重启。每个受影响服务都需登记。","project service agent?"),
  ("end_edit","结束自己的编辑任务，task 来自 begin_edit。不会重启。确认 edits 为 0 且代码已完成后，另调 restart_service。","project service task"),
  ("restart_service","确认重启。Java 需要编译时保留旧进程，轮询 service_status，直到 rebuilding=false 并检查 build_error 与新 PID。","project service"),
+ ("validate_build","只编译 Java，不切换服务。结束编辑后调用，使用 service_status 查看 validation。","project service"),
+ ("wait_ready","等待当前服务就绪或失败，最多 60 秒；检查 ready、health 和 build_error。","project service timeout?"),
+ ("verify_services","批量核对项目中获授权服务的就绪、健康和编译状态。","project"),
+ ("change_impact","查看 Git 工作区涉及的模块和预检建议，包含文件路径。","project"),
  ("control_group","按组合名称对所有成员执行 start、stop 或 restart。检查每项结果。","project group action")
  ]{
  let mut props=json!({});let mut required=vec![];
@@ -34,6 +38,7 @@ pub fn definitions() -> Value {
  let key=field.trim_end_matches('?');
  if field==key{required.push(key)}
  props[key]=match key{
+ "timeout"=>json!({"type":"integer","minimum":1,"maximum":60}),
  "limit"=>json!({"type":"integer","minimum":1,"maximum":200,"default":60}),
  "after"=>json!({"type":"integer","minimum":0}),
  "action"=>json!({"type":"string","enum":["start","stop","restart"]}),
@@ -42,7 +47,7 @@ pub fn definitions() -> Value {
  _=>json!({"type":"string"})
  };
  }
- let read=name.starts_with("list_")||matches!(name,"read_logs"|"service_status");
+ let read=name.starts_with("list_")||matches!(name,"read_logs"|"service_status"|"wait_ready"|"verify_services"|"change_impact");
  tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":!read}}))
  }
     json!({"tools":tools})
@@ -122,10 +127,13 @@ fn sanitize(line: &str) -> String {
 fn entry(p: &Project, s: &Service, m: &Manager) -> Value {
     let id = format!("{}|{}", p.root, s.dir);
     let (states, _) = m.snapshot(String::new(), 0);
-    let status = states
+    let mut status = states
         .get(&id)
         .map(|x| json!(x))
         .unwrap_or(json!({"phase":"stopped","pid":null}));
+    if p.permissions["files"] == false {
+        status["changes"] = json!([]);
+    }
     let mut fields = json!({"id":s.dir,"name":s.name,"module":s.module,"kind":s.kind,"entry":s.class,"port":s.port,"ports":s.ports,"profile":s.profile,"status":status});
     if let Some(n) = s.extra {
         fields["xxlJobPort"] = json!(n);
@@ -172,12 +180,24 @@ pub fn call(
     let &[p] = hits.as_slice() else {
         return Err("项目未授权、未导入或名称重复，请使用 list_projects 返回的根目录".into());
     };
+    if name == "change_impact" {
+        let paths = crate::inspectors::git_files(std::path::Path::new(&p.root));
+        return Ok(
+            json!({"services":p.services.iter().map(|s|json!({"id":s.dir,"checks":crate::inspectors::check(&spec(p,s),&paths)})).collect::<Vec<_>>() }),
+        );
+    }
     if name == "list_directory" {
         return directory(p, args["path"].as_str().unwrap_or(""));
     }
     let mut m = manager.lock().map_err(|_| "进程管理器不可用")?;
     m.tick();
     let mut groups = p.groups.iter().chain(&p.custom);
+    if name == "verify_services" {
+        let states = m.snapshot(String::new(), 0).0;
+        return Ok(
+            json!({"services":p.services.iter().map(|s|{let id=spec(p,s).id();let st=states.get(&id);let mut v=json!({"service":s.name,"ready":st.is_some_and(|t|t.phase=="running"&&!t.rebuilding&&t.build_error.is_empty()),"status":st});if p.permissions["files"]==false&&st.is_some(){v["status"]["changes"]=json!([])}if p.permissions["logs"]!=false{v["recent_errors"]=json!(m.recent_errors(&id).iter().map(|l|sanitize(l)).collect::<Vec<_>>())}v}).collect::<Vec<_>>() }),
+        );
+    }
     if name == "list_services" {
         return Ok(
             json!({"services":p.services.iter().map(|s|entry(p,s,&m)).collect::<Vec<_>>(),"groups":groups.collect::<Vec<_>>() }),
@@ -229,12 +249,32 @@ pub fn call(
     };
     match name {
         "begin_edit" => {
-            let task = m.begin_edit(&spec(p, s).id())?;
+            let task =
+                m.register_edit(&spec(p, s).id(), args["agent"].as_str().unwrap_or("MCP"))?;
             Ok(json!({"task":task,"status":entry(p,s,&m)["status"]}))
         }
         "end_edit" => {
             let edits = m.end_edit(&spec(p, s).id(), Some(param("task")?))?;
             Ok(json!({"edits":edits,"restarted":false}))
+        }
+        "validate_build" => apply(&mut m, p, s, "validate"),
+        "wait_ready" => {
+            let mut value = entry(p, s, &m);
+            if p.permissions["logs"] != false {
+                value["recent_errors"] = json!(m
+                    .recent_errors(&spec(p, s).id())
+                    .iter()
+                    .map(|l| sanitize(l))
+                    .collect::<Vec<_>>())
+            }
+            let st = &value["status"];
+            let ready =
+                st["phase"] == "running" && st["rebuilding"] != true && st["build_error"] == "";
+            let done = ready
+                || (!st["rebuilding"].as_bool().unwrap_or(false)
+                    && (matches!(st["phase"].as_str(), Some("failed" | "stopped"))
+                        || st["build_error"].as_str().is_some_and(|v| !v.is_empty())));
+            Ok(json!({"ready":ready,"done":done,"service":value}))
         }
         "service_status" => Ok(entry(p, s, &m)),
         "analyze_logs" => {

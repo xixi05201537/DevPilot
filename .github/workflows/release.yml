@@ -99,6 +99,10 @@ jobs:
 
           **Windows x64**　[安装版]($base/DevPilot-Setup.exe) · [便携版]($base/DevPilot-Windows-x64.zip)
           EOF
+            if [[ -f "../docs/releases/$tag.md" ]]; then
+              printf '\n' >> ../downloads.md
+              cat "../docs/releases/$tag.md" >> ../downloads.md
+            fi
             gh release create "$tag" ./* --notes-file ../downloads.md --draft --target "$GITHUB_SHA" --title "DevPilot $tag" --generate-notes
           fi
           gh release edit "$tag" --draft=false --latest

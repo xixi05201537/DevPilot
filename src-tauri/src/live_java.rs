@@ -61,29 +61,152 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub struct Watch {
+use notify::{RecursiveMode, Watcher};
+use std::{
+    collections::HashMap,
+    sync::{mpsc, LazyLock, Mutex, Weak},
+};
+struct Subscription {
+    dirty: AtomicBool,
+    changed: Mutex<Vec<String>>,
+    spec: Spec,
     baseline: String,
-    dirty: Arc<AtomicBool>,
+}
+type Pool = Mutex<Vec<Weak<Subscription>>>;
+static ROOTS: LazyLock<Mutex<HashMap<String, Weak<Pool>>>> = LazyLock::new(Default::default);
+pub struct Watch {
+    state: Arc<Subscription>,
+    _root: Arc<Pool>,
+}
+fn monitor(root: PathBuf, pool: Weak<Pool>) {
+    let (tx, rx) = mpsc::sync_channel(512);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let flag = overflow.clone();
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.as_ref().is_ok_and(|e| e.kind.is_access()) {
+            return;
+        }
+        if tx.try_send(event).is_err() {
+            flag.store(true, Ordering::Relaxed)
+        }
+    })
+    .and_then(|mut w| {
+        w.watch(&root, RecursiveMode::Recursive)?;
+        Ok(w)
+    });
+    let mut elapsed = std::time::Instant::now();
+    let mut first = true;
+    while pool.strong_count() > 0 {
+        std::thread::sleep(Duration::from_millis(450));
+        let mut paths = Vec::new();
+        let mut full = first
+            || overflow.swap(false, Ordering::Relaxed)
+            || elapsed.elapsed().as_secs() >= if watcher.is_ok() { 60 } else { 4 };
+        first = false;
+        for event in rx.try_iter() {
+            match event {
+                Ok(e) if !e.need_rescan() => {
+                    for p in e.paths {
+                        if let Ok(rel) = p.strip_prefix(&root) {
+                            if !rel.components().any(|c| {
+                                matches!(
+                                    c.as_os_str().to_str(),
+                                    Some(
+                                        "build"
+                                            | "target"
+                                            | ".gradle"
+                                            | "node_modules"
+                                            | "logs"
+                                            | ".idea"
+                                            | "dist"
+                                    )
+                                )
+                            }) && (!rel.starts_with(".git") || rel == Path::new(".git/HEAD"))
+                            {
+                                paths.push(p)
+                            }
+                        }
+                    }
+                }
+                _ => full = true,
+            }
+        }
+        if !full && paths.is_empty() {
+            continue;
+        }
+        if full {
+            elapsed = std::time::Instant::now()
+        }
+        let Some(pool) = pool.upgrade() else { break };
+        let active = {
+            let mut subs = pool.lock().unwrap();
+            subs.retain(|x| x.strong_count() > 0);
+            subs.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+        };
+        for sub in active {
+            let s = &sub.spec.service;
+            let relevant =
+                crate::runtime::related(&root, &root.join(s.module_dir.as_ref().unwrap_or(&s.dir)));
+            let hits = paths
+                .iter()
+                .filter(|p| {
+                    p.parent() == Some(root.as_path())
+                        || p.starts_with(root.join(".git"))
+                        || relevant
+                            .iter()
+                            .any(|d| p.starts_with(d.join("src/main")) || p.parent() == Some(d))
+                })
+                .collect::<Vec<_>>();
+            if !full && hits.is_empty() {
+                continue;
+            }
+            let dirty = source_id(&sub.spec, true) != sub.baseline;
+            sub.dirty.store(dirty, Ordering::Relaxed);
+            let mut changed = sub.changed.lock().unwrap();
+            if !dirty {
+                changed.clear()
+            } else {
+                for p in hits {
+                    let name = p.strip_prefix(&root).unwrap_or(p).display().to_string();
+                    if changed.len() < 40 && !changed.contains(&name) {
+                        changed.push(name)
+                    }
+                }
+            }
+        }
+    }
 }
 impl Watch {
     pub fn new(spec: &Spec, baseline: String) -> Self {
-        let dirty = Arc::new(AtomicBool::new(false));
-        let flag = Arc::downgrade(&dirty);
-        let spec = spec.clone();
-        let snapshot = baseline.clone();
-        std::thread::spawn(move || {
-            while flag.strong_count() != 0 {
-                std::thread::sleep(Duration::from_secs(4));
-                let Some(current) = flag.upgrade() else { break };
-                current.store(source_id(&spec, true) != snapshot, Ordering::Relaxed);
-            }
+        let state = Arc::new(Subscription {
+            dirty: AtomicBool::new(false),
+            changed: Mutex::default(),
+            spec: spec.clone(),
+            baseline,
         });
-        Self { baseline, dirty }
+        let mut roots = ROOTS.lock().unwrap();
+        roots.retain(|_, v| v.strong_count() > 0);
+        let pool = roots
+            .get(&spec.root)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let p = Arc::new(Pool::default());
+                let weak = Arc::downgrade(&p);
+                roots.insert(spec.root.clone(), weak.clone());
+                let root = PathBuf::from(&spec.root);
+                std::thread::spawn(move || monitor(root, weak));
+                p
+            });
+        pool.lock().unwrap().push(Arc::downgrade(&state));
+        Self { state, _root: pool }
     }
     pub fn dirty(&self) -> bool {
-        self.dirty.load(Ordering::Relaxed)
+        self.state.dirty.load(Ordering::Relaxed)
+    }
+    pub fn changes(&self) -> Vec<String> {
+        self.state.changed.lock().unwrap().clone()
     }
     pub fn changed_now(&self, spec: &Spec) -> bool {
-        source_id(spec, true) != self.baseline
+        source_id(spec, true) != self.state.baseline
     }
 }

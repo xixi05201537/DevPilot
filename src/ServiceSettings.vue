@@ -32,6 +32,7 @@ function save(){
       <div v-for="key in (['jdk','node','maven'] as const)" class="bar tool-home" :key="key"><b>{{key==='jdk'?'JDK':key==='node'?'Node.js':'Maven'}}</b><input v-if="key==='jdk'" v-model="jdk" placeholder="安装根目录，留空自动查找"/><input v-else v-model="settings[key]" placeholder="安装根目录，留空自动查找"/><button type="button" @click="choose(key)"><Icon n="Folder"/>选择</button></div>
       <Environment @busy="envBusy=$event" :config="settings" :project="project" @jdk="jdk=$event"/>
       <label class="check-option"><input type="checkbox" v-model="settings.smart"/>智能编译 Java 项目</label>
+      <label class="check-option"><input type="checkbox" v-model="settings.offline"/>离线构建 · 需要提前缓存依赖</label>
       <button class="end primary" :disabled="envBusy||busy">保存项目环境</button>
     </form>
     <form v-else-if="tab==='policy' && service" @submit.prevent="save">
@@ -44,6 +45,9 @@ function save(){
       <label class="check-option"><input type="checkbox" v-model="rule.notify"/>服务异常退出时发送桌面通知</label>
       <label v-if="java">Java 调试端口 · 0 关闭<input required type="number" min="0" max="65535" v-model.number="rule.debug"/></label>
       <small v-if="java">仅监听 127.0.0.1。启动后可在 VS Code 中使用 Java Attach 连接。</small>
+      <label>优雅关闭 · 本机 POST 路径（选填）<input v-model.trim="rule.graceful" placeholder="例如 /actuator/shutdown" /></label>
+      <label v-if="rule.graceful">等待毫秒数（200–5000）<input type="number" min="200" max="5000" v-model.number="rule.grace_ms" placeholder="2000"/></label>
+      <small>仅对属于该服务的本机 IPv4 监听端口发起请求。超时后结束进程树。</small>
       <button class="end primary">保存服务策略</button>
     </form>
 

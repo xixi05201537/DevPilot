@@ -331,7 +331,10 @@ fn tray(app: &App, shortcut: &str) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let exit = MenuItem::with_id(app, "quit", "退出并停止托管服务", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &mini, &exit])?;
+    let start = MenuItem::with_id(app, "tray-start", "启动当前服务", true, None::<&str>)?;
+    let restart = MenuItem::with_id(app, "tray-restart", "重启当前服务", true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "tray-stop", "停止当前服务", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &mini, &start, &restart, &stop, &exit])?;
     let mut builder = TrayIconBuilder::new()
         .tooltip("DevPilot · 本地服务")
         .menu(&menu)
@@ -343,6 +346,13 @@ fn tray(app: &App, shortcut: &str) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main(app),
             "quick" => toggle(app),
+            "tray-start" | "tray-restart" | "tray-stop" => {
+                let _ = app.emit_to(
+                    "main",
+                    "tray-service",
+                    event.id.as_ref().trim_start_matches("tray-"),
+                );
+            }
             "quit" => quit(app),
             _ => (),
         })

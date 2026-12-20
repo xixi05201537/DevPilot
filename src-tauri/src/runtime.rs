@@ -21,6 +21,9 @@ pub struct Runtime {
     pub env: HashMap<String, String>,
     pub profile: String,
     pub smart: Option<bool>,
+    pub offline: bool,
+    pub graceful: String,
+    pub grace_ms: u64,
     pub debug: u16,
     pub health: String,
     pub port: u16,
@@ -270,7 +273,45 @@ fn fingerprint(
             }
         }
     }
-    let mut pending = vec![module.clone()];
+    for dir in related(root, &module) {
+        for file in [
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "gradle.lockfile",
+            "gradle.properties",
+        ] {
+            visit(&dir.join(file), &mut h, 0, false, metadata_only);
+        }
+        visit(&dir.join("src/main"), &mut h, 0, true, metadata_only);
+    }
+    for path in [
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "gradle.properties",
+        "gradle.lockfile",
+        "gradle",
+        ".mvn",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+    ] {
+        visit(&root.join(path), &mut h, 0, false, metadata_only)
+    }
+    let path = module
+        .join(if spec.service.kind == "Maven" {
+            "target"
+        } else {
+            "build"
+        })
+        .join(".devpilot-inputs");
+    (path, format!("{:x}", h.finalize()))
+}
+pub fn related(root: &Path, module: &Path) -> Vec<std::path::PathBuf> {
+    let mut pending = vec![module.to_path_buf()];
     let mut seen = std::collections::HashSet::new();
     let mut candidates = Vec::new();
     fn modules(dir: &Path, depth: u8, out: &mut Vec<std::path::PathBuf>) {
@@ -299,22 +340,6 @@ fn fingerprint(
     }
     modules(root, 0, &mut candidates);
     candidates.sort();
-    for path in [
-        "pom.xml",
-        "build.gradle",
-        "build.gradle.kts",
-        "settings.gradle",
-        "settings.gradle.kts",
-        "gradle.properties",
-        "gradle.lockfile",
-        "gradle",
-        ".mvn",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-    ] {
-        visit(&root.join(path), &mut h, 0, false, metadata_only)
-    }
     while let Some(dir) = pending.pop() {
         if !seen.insert(dir.clone()) {
             continue;
@@ -328,10 +353,8 @@ fn fingerprint(
             "gradle.properties",
         ] {
             let path = dir.join(file);
-            visit(&path, &mut h, 0, false, metadata_only);
             declarations.push_str(&fs::read_to_string(path).unwrap_or_default());
         }
-        visit(&dir.join("src/main"), &mut h, 0, true, metadata_only);
         for other in &candidates {
             let name = other.file_name().unwrap_or_default().to_string_lossy();
             if !seen.contains(other)
@@ -344,20 +367,9 @@ fn fingerprint(
             }
         }
     }
-    let path = root
-        .join(
-            spec.service
-                .module_dir
-                .as_deref()
-                .unwrap_or(&spec.service.dir),
-        )
-        .join(if spec.service.kind == "Maven" {
-            "target"
-        } else {
-            "build"
-        })
-        .join(".devpilot-inputs");
-    (path, format!("{:x}", h.finalize()))
+    let mut paths = seen.into_iter().collect::<Vec<_>>();
+    paths.sort();
+    paths
 }
 pub fn save_stamp(spec: &Spec) {
     let (path, digest) = stamp(spec);

@@ -1,6 +1,6 @@
 [package]
 name = "devpilot"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.92"
 
@@ -25,6 +25,8 @@ semver = "1"
 sha2 = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
 keyring = { version = "3.6", features = ["windows-native", "apple-native"] }
+notify = { version = "8.2.0", default-features = false, features = ["macos_fsevent"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell"] }

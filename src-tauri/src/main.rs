@@ -3,6 +3,7 @@ mod ai;
 mod archive;
 mod desktop;
 mod folders;
+mod inspectors;
 mod live_java;
 mod local_listener;
 mod manager;
@@ -10,6 +11,7 @@ mod maven;
 mod mcp;
 mod platform;
 mod readiness;
+mod resources;
 mod runtime;
 mod scan;
 #[cfg(feature = "smoke")]
@@ -104,6 +106,7 @@ fn resize_main(window: tauri::WebviewWindow, width: u32, height: u32) -> Result<
         .map_err(|e| e.to_string())
 }
 fn main() {
+    resources::sample();
     let shared = Shared::default();
     let worker = Arc::downgrade(&shared);
     thread::spawn(move || {
@@ -120,6 +123,8 @@ fn main() {
         .on_window_event(desktop::window_event);
     #[cfg(feature = "smoke")]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        inspectors::preflight,
+        inspectors::limits,
         archive::log_settings,
         folders::choose_folder,
         working_directory,
@@ -148,6 +153,8 @@ fn main() {
     ]);
     #[cfg(not(feature = "smoke"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        inspectors::preflight,
+        inspectors::limits,
         archive::log_settings,
         folders::choose_folder,
         working_directory,
