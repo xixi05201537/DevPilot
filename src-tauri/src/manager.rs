@@ -482,6 +482,7 @@ impl Logs {
 }
 #[derive(Default, Clone, Serialize)]
 pub struct Status {
+    pub launch_seq: u64,
     pub edits: usize,
     pub tasks: Vec<(String, i64)>,
     pub validation: String,
@@ -620,6 +621,7 @@ impl Slot {
             return Ok(());
         }
         self.state = Status {
+            launch_seq: self.log_start,
             phase: match task {
                 Task::Build => "building",
                 Task::Run => "starting",

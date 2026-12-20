@@ -261,6 +261,14 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
         }
         "jvm" if pid > 4 => crate::jvm::sample(root, pid, a["limits"] == true),
         "jvm_threads" if pid > 4 => crate::jvm::inspect(root, pid),
+        "java_metrics" if pid > 4 => {
+            let port = a["port"]
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or("请设置监控端口")?;
+            crate::metrics::read(pid, port)
+        }
         "save" | "load" | "peek" => {
             let target = path(root)?.join(if a["portable"] == true {
                 "DevPilot-sync.json"

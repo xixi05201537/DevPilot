@@ -60,6 +60,7 @@ type Project = GroupData & {
   sorted?: boolean
 }
 type Status = Stats & {
+  launch_seq?:number
   startup_ms?:number;last_failure?:string;
   edits?:number; changed?:boolean; rebuilding?:boolean; build_error?:string;
   phase: string
@@ -1222,7 +1223,7 @@ onMounted(() => {
             <select aria-label="切换环境" :value="project.profileConfig?.mode||''" @change="changeProfile(($event.target as HTMLSelectElement).value)"><option value="">继承环境</option><option v-for="m in ['local','dev','test']" :key="m">{{m}}</option></select>
             <button class="ops-trigger" @click="ops='运行检查'" title="启动预检、资源与变更"><Icon n="Activity"/>运行检查{{branchChanges[root]?' •':''}}{{changedServices.length?' · '+changedServices.length:''}}</button>
             <button title="打开当前服务策略" @click="prefs?.open('policy')"><Icon n="Settings2"/>服务策略</button>
-            <button v-if="!selected.manual && selected.dir!=='@web'" class="jvm-tab" :aria-pressed="jvm" @click="jvm=!jvm"><Icon :n="jvm?'Terminal':'Activity'"/>{{jvm?'返回运行日志':'JVM 监控'}}</button>
+            <button v-if="!selected.manual && selected.dir!=='@web'" class="jvm-tab" :aria-pressed="jvm" @click="jvm=!jvm"><Icon :n="jvm?'Terminal':'Activity'"/>{{jvm?'返回运行日志':'服务监控'}}</button>
             <small v-if="git" class="branch" :title="git">{{git}}</small>
             <button class="end" @click="quick('code')">VS Code</button><button title="打开项目目录" @click="quick('folder')"><Icon n="Folder"/></button>
             <button title="打开终端" @click="quick('terminal')"><Icon n="Terminal"/></button><button title="浏览器打开" :disabled="!realPort(selected)" @click="quick('browser')"><Icon n="Eye"/></button>
@@ -1306,8 +1307,9 @@ onMounted(() => {
           <div class="log-size" title="上下拖动调整监控区域，双击重置" @pointerdown.prevent="resize($event,false)" @dblclick="layout.height=0"></div>
           </template>
           <section v-if="jvm" class="service-jvm">
-            <div class="bar"><Icon n="Activity"/><b>JVM 监控</b><small>{{selected.name}}</small></div>
-            <JvmMetrics :state="health[activeId]" @refresh="refreshJvm(activeId)" @inspect="inspectThreads(activeId)"/>
+            <JvmMetrics :key="[activeId,status?.pid,status?.started].join('|')" :state="health[activeId]" :logs="logs" :start="status?.launch_seq ?? 0"
+              :port="selected.policy?.metricsPort || selected.ports?.Actuator || (selected.policy?.health==='actuator' && selected.policy.port) || realPort(selected)"
+              @refresh="refreshJvm(activeId)" @inspect="inspectThreads(activeId)"/>
           </section>
           <section v-else class="console" :class="{ max }">
             <div class="bar">

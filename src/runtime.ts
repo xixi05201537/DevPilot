@@ -1,6 +1,6 @@
 import {invoke} from '@tauri-apps/api/core'
 export type Profile={offline?:boolean;mode:string; env:Record<string,string>;node:string;maven:string;smart:boolean}
-export type Policy={alerts?:import('./health').Limits;graceful?:string;grace_ms?:number;health:string;port:number;path:string;debug:number;retries:number;delay:number;notify:boolean}
+export type Policy={metricsPort?:number;alerts?:import('./health').Limits;graceful?:string;grace_ms?:number;health:string;port:number;path:string;debug:number;retries:number;delay:number;notify:boolean}
 export type RuntimeProject={root:string;jdk:string;profileConfig?:Profile}
 export type RuntimeService={dir:string;policy?:Policy}
 export const defaults=():Profile=>({mode:'',env:{local:'',dev:'',test:''},node:'',maven:'',smart:true})

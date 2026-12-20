@@ -36,15 +36,25 @@ import java.net.*;
 @SpringBootApplication
 public class DemoApplication {
     public static void main(String[] args) throws Exception {
-        try(ServerSocket server = new ServerSocket(Integer.getInteger("dp.port"),2,InetAddress.getByName("127.0.0.1"))){
+        var server = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress("127.0.0.1",Integer.getInteger("dp.port")),2);
+        server.createContext("/actuator/prometheus", exchange -> {
+            byte[] data = ("http_server_requests_seconds_count{method=\"GET\",uri=\"/demo\",status=\"200\"} 2\n"
+                + "http_server_requests_seconds_sum{method=\"GET\",uri=\"/demo\",status=\"200\"} 0.75\n"
+                + "hikaricp_connections_active{pool=\"test-db\"} 9\nhikaricp_connections_max{pool=\"test-db\"} 10\n").getBytes();
+            exchange.sendResponseHeaders(200,data.length);
+            try(var out = exchange.getResponseBody()){out.write(data);}
+        });
+        try {
             System.out.println("Starting DemoApplication");
+            server.start();
+            System.out.println("slow sql 405 millis. SELECT * FROM demo WHERE id=1234");
             System.out.println("ENV_" + System.getenv("DP_ENV"));
             Thread.sleep(1650);
             System.out.println("INFO DemoApplication -Started DemoApplication in 1.65 seconds (process running for 1.8)");
             System.out.println("DEV_PILOT_OK " + ProcessHandle.current().pid());
             System.err.println("STDERR_OK");
             while(true){System.out.println("heartbeat");Thread.sleep(1000);}
-        }
+        } finally { server.stop(0); }
     }
 }
 "@ | Set-Content -Encoding ascii "$name\src\main\java\DemoApplication.java"

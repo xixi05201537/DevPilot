@@ -12,7 +12,7 @@ const java=computed(()=>!props.service?.manual && props.service?.dir!=='@web')
 const clone=<T,>(o:T):T=>JSON.parse(JSON.stringify(o))
 const settings=ref(clone(props.project?.profileConfig||defaults())),jdk=ref(props.project?.jdk||''),rule=ref(clone(props.service?.policy||policy(props.service?.port)))
 const alerts=ref({...alertDefaults,...rule.value.alerts})
-const alertFields=[['memory','进程内存 (MB)',1048576],['cpu','CPU (%)',65535],['heap','堆使用率 (%)',100],['threads','JVM 线程数',1000000],['full','Full GC 次数 / 分钟',10000],['gc','GC 耗时占比 (%)',100]] as const
+const alertFields=[['memory','进程内存 (MB)',1048576],['cpu','CPU (%)',65535],['heap','堆使用率 (%)',100],['threads','JVM 线程数',1000000],['full','Full GC 次数 / 分钟',10000],['gc','GC 耗时占比 (%)',100],['growth','老年代低点增长 / 5 分钟 (MB)',1048576]] as const
 async function perform(fn:()=>Promise<void>){if(busy.value)return;busy.value=true;error.value=message.value='';try{await fn()}catch(e){error.value=String(e)}finally{busy.value=false}}
 async function choose(key:string){await perform(async()=>{const dir=await invoke<string|null>('choose_folder');if(!dir)return;if(key==='jdk')jdk.value=dir;else settings.value[key as 'node'|'maven']=dir})}
 function save(){
@@ -48,12 +48,13 @@ function save(){
       <label class="check-option"><input type="checkbox" v-model="rule.notify"/>服务异常退出时发送桌面通知</label>
       <label v-if="java">Java 调试端口 · 0 关闭<input required type="number" min="0" max="65535" v-model.number="rule.debug"/></label>
       <small v-if="java">仅监听 127.0.0.1。启动后可在 VS Code 中使用 Java Attach 连接。</small>
+      <label v-if="java">监控端口 · 留空自动识别 Actuator<input type="number" min="1" max="65535" v-model.number="rule.metricsPort" placeholder="/actuator/prometheus"/></label>
       <label>优雅关闭 · 本机 POST 路径（选填）<input v-model.trim="rule.graceful" placeholder="例如 /actuator/shutdown" /></label>
       <label v-if="rule.graceful">等待毫秒数（200–5000）<input type="number" min="200" max="5000" v-model.number="rule.grace_ms" placeholder="2000"/></label>
       <small>仅对属于该服务的本机 IPv4 监听端口发起请求。超时后结束进程树。</small>
       <details class="health-settings"><summary>资源异常提示</summary>
         <small>仅对当前服务生效。填 0 关闭该项。内存、CPU 和线程持续超限 10 秒后提示，GC 按最近 60 秒采样差值判断。不会自动重启。</small>
-        <label v-for="[k,title,max] of alertFields.slice(0,java?6:2)" :key="k">{{title}}<input type="number" min="0" :max="max" required :data-alert="k" v-model.number="alerts[k]"/></label>
+        <label v-for="[k,title,max] of alertFields.slice(0,java?alertFields.length:2)" :key="k">{{title}}<input type="number" min="0" :max="max" required :data-alert="k" v-model.number="alerts[k]"/></label>
         <button type="button" @click="alerts={...alertDefaults}">恢复默认阈值</button>
       </details>
       <button class="end primary">保存服务策略</button>

@@ -29,3 +29,31 @@ assert.deepEqual(keys(), ['heap', 'threads'])
 d.resetJvm()
 assert.deepEqual(keys(), [])
 console.log('PASS sustained alerts, recovery, GC deltas, counter reset and unavailable JVM readings')
+const pressure = new Detector()
+const rising = (i, old = 520 + 15 * Math.floor(i / 4)) => ({
+  ...sample,
+  threads: 12,
+  maxHeap: 1000,
+  heap: old + 40,
+  old,
+  young: i,
+})
+for (let i = 0; i < 20; i++) pressure.jvm(i * 15000, rising(i), defaults)
+assert.deepEqual(pressure.list, [])
+pressure.jvm(300000, rising(20), defaults)
+assert.equal(pressure.list[0].key, 'growth')
+pressure.jvm(315000, rising(21, 350), defaults)
+assert.deepEqual(pressure.list, [])
+pressure.jvm(400000, rising(22), defaults)
+assert.equal(pressure.trend.length, 1)
+for (const option of ['no-gc', 'recover', 'off', 'unavailable']) {
+  const test = new Detector()
+  for (let i = 0; i < 40; i++) {
+    const value = rising(i)
+    if (option === 'no-gc') value.young = 2
+    if (option === 'recover' && i % 4 === 0) value.old = 440
+    if (option === 'unavailable') value.old = null
+    test.jvm(i * 15000, value, option === 'off' ? { ...defaults, growth: 0 } : defaults)
+    assert.deepEqual(test.list, [], option)
+  }
+}

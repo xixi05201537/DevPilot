@@ -16,7 +16,7 @@ const emit = defineEmits(['monitor', 'settings', 'process'])
         <p>{{ a.hint }}</p>
       </div>
       <div class="bar">
-        <button v-if="java" @click="emit('monitor')">JVM 监控</button
+        <button v-if="java" @click="emit('monitor')">服务监控</button
         ><button @click="emit('process')">查看进程树</button
         ><button @click="emit('settings')">调整阈值</button>
       </div>

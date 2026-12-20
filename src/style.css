@@ -976,5 +976,5 @@ aside .caption .open-plans{width:auto;padding:0 4px;font-size:12px}
 .console .ai-trigger{gap:5px;color:#87f2d2;background:#20443f;padding:0 10px;min-height:30px}
 @media(max-width:1150px){.console:not(.merged)>.bar>span{display:none}.console:not(.merged)>.bar>button{padding-inline:6px}}
 .service-jvm{flex:1;min-height:0;overflow:auto;padding:16px 20px;border:1px solid var(--line);border-radius:12px}
-.service-jvm .jvm-bar{margin:8px 0 14px}.service-jvm button,.quick-tools .jvm-tab[aria-pressed=true]{color:var(--accent-text);background:var(--tint)}
+.service-jvm .jvm-bar button,.quick-tools .jvm-tab[aria-pressed=true]{color:var(--accent-text);background:var(--tint)}
 .health-flag{color:#eda12a;display:inline-flex;align-items:center;flex:none}.health-flag svg{width:15px;height:15px}.health-settings{padding:10px 12px;border:1px solid var(--line);border-radius:8px}.health-settings summary{cursor:pointer;font-weight:600}.health-settings label{display:flex;align-items:center;justify-content:space-between;margin:8px 0}.health-settings input{max-width:108px}

@@ -70,6 +70,24 @@ pub fn shutdown(tree: &Tree, port: u16, path: &str) -> bool {
         .and_then(|c| c.post(format!("http://127.0.0.1:{port}{path}")).send())
         .is_ok_and(|r| r.status().is_success())
 }
+pub fn metrics_address(port: u16, pid: u32) -> Option<IpAddr> {
+    let rows = listeners(port)?;
+    [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ]
+    .into_iter()
+    .find(|ip| {
+        let mut matched = rows
+            .iter()
+            .filter(|(addr, _)| {
+                addr == ip || addr.is_unspecified() && addr.is_ipv4() == ip.is_ipv4()
+            })
+            .peekable();
+        matched.peek().is_some() && matched.all(|(_, owner)| *owner == pid)
+    })
+}
+
 fn check(port: u16, belongs: &impl Fn(u32) -> bool) -> ResultState {
     let Some(rows) = listeners(port) else {
         return ResultState::Unavailable;

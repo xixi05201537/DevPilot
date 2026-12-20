@@ -2,6 +2,7 @@ import { reactive, markRaw, onUnmounted, watch, type Ref } from 'vue'
 import { defaults, Detector, type Alert, type JvmSample, type Limits } from './health'
 import { utility, type BasicService, type Stats } from './runtime'
 export type Health = {
+  trend: { time: number; value: JvmSample }[]
   pid: number
   started?: number
   loading: boolean
@@ -9,7 +10,13 @@ export type Health = {
   time: number
   metrics?: JvmSample
   alerts: Alert[]
-  inspection?: { blocked: number; deadlock: boolean; time: number }
+  inspection?: {
+    blocked: number
+    deadlock: boolean
+    time: number
+    total: number
+    rows: { name: string; id: string; state: string; stack: string[]; cpu: number | null }[]
+  }
   inspecting: boolean
   inspectionError: string
 }
@@ -31,6 +38,7 @@ export function useHealth(
     states.value[id]?.started === e.started &&
     states.value[id]?.phase === 'running'
   function publish(e: Entry) {
+    e.trend = markRaw(e.detector.trend)
     const alerts = e.detector.list
     if (e.inspection?.deadlock)
       alerts.unshift({
@@ -79,7 +87,7 @@ export function useHealth(
     e.inspecting = true
     e.inspectionError = ''
     try {
-      const r = await utility<{ blocked: number; deadlock: boolean }>('jvm_threads', {
+      const r = await utility<NonNullable<Health['inspection']>>('jvm_threads', {
         pid: e.pid,
         root: catalog.value.get(id)?.p.jdk,
       })
@@ -121,6 +129,7 @@ export function useHealth(
           loading: false,
           error: '',
           alerts: [],
+          trend: [],
           inspecting: false,
           inspectionError: '',
         }
@@ -134,7 +143,8 @@ export function useHealth(
       }
       if (s.manual || s.dir === '@web' || e.loading || document.hidden) continue
       const focused = jvm.value && id === current.value
-      if (!focused && !limits.heap && !limits.threads && !limits.gc && !limits.full) continue
+      if (!focused && !limits.heap && !limits.threads && !limits.gc && !limits.full && !limits.growth)
+        continue
       const due = e.last + (e.error ? 60000 : focused ? 5000 : 15000)
       if (t >= due && due < oldest) {
         next = id

@@ -96,9 +96,38 @@ fn counters(data: &str) -> Result<Value, String> {
         })
         .then(|| values.get("sun.gc.collector.1.invocations"))
         .flatten();
-    Ok(
-        json!({"heap":heap.map(|v|v as f64/1048576.),"threads":threads,"young":values.get("sun.gc.collector.0.invocations"),"full":full,"seconds":seconds}),
-    )
+    let mb = |n: u64| n as f64 / 1048576.;
+    let sum = |prefix: &str, suffix: &str| {
+        values
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix) && k.ends_with(suffix))
+            .map(|(_, n)| *n)
+            .reduce(u64::saturating_add)
+    };
+    // A non-generational collector may not expose these spaces at all.
+    let old = data.lines().any(|l| {
+        l.starts_with("sun.gc.generation.1.name=") && l.to_ascii_lowercase().contains("old")
+    });
+    let eden = data.lines().any(|l| {
+        l.starts_with("sun.gc.generation.0.space.0.name=")
+            && l.to_ascii_lowercase().contains("eden")
+    });
+    let classes = |key: &str, shared: &str| {
+        values
+            .get(key)
+            .map(|n| n.saturating_add(*values.get(shared).unwrap_or(&0)))
+    };
+    Ok(json!({
+        "heap":heap.map(mb), "threads":threads, "young":values.get("sun.gc.collector.0.invocations"), "full":full, "seconds":seconds,
+        "eden":eden.then(|| values.get("sun.gc.generation.0.space.0.used").copied().map(mb)),
+        "survivor":eden.then(|| sum("sun.gc.generation.0.space.", ".used").zip(values.get("sun.gc.generation.0.space.0.used")).map(|(all, e)| mb(all.saturating_sub(*e)))),
+        "old":old.then(||sum("sun.gc.generation.1.space.", ".used").map(mb)),
+        "meta":values.get("sun.gc.metaspace.used").copied().map(mb),
+        "committed":values.iter().filter(|(k,_)|k.starts_with("sun.gc.generation.") && !k.contains(".space.") && k.ends_with(".capacity")).map(|(_,v)|*v).reduce(u64::saturating_add).map(mb),
+        "loaded":classes("java.cls.loadedClasses", "java.cls.sharedLoadedClasses"),
+        "unloaded":classes("java.cls.unloadedClasses", "java.cls.sharedUnloadedClasses"),
+        "peak":values.get("java.threads.livePeak"),"daemon":values.get("java.threads.daemon")
+    }))
 }
 pub fn sample(home: &str, pid: u32, limits: bool) -> Result<Value, String> {
     let pid = pid.to_string();
@@ -124,12 +153,121 @@ fn inspect_dump(text: &str) -> Result<Value, String> {
         json!({"blocked":text.lines().filter(|l|l.trim_start().starts_with("java.lang.Thread.State: BLOCKED")).count(),"deadlock":text.lines().any(|l|l.starts_with("Found ")&&l.contains("deadlock"))}),
     )
 }
+#[derive(serde::Serialize)]
+struct JavaThread<'a> {
+    name: &'a str,
+    id: &'a str,
+    state: &'a str,
+    stack: Vec<&'a str>,
+    cpu: Option<f64>,
+    #[serde(skip)]
+    counters: Option<(f64, f64)>,
+}
+
+fn threads(text: &str) -> Vec<JavaThread<'_>> {
+    let mut rows = Vec::new();
+    for block in text.split("\n\"") {
+        let Some((name, tail)) = block.trim_start_matches('"').rsplit_once("\" #") else {
+            continue;
+        };
+        let mut lines = tail.lines();
+        let Some(header) = lines.next() else { continue };
+        let Some(id) = header
+            .split_whitespace()
+            .next()
+            .filter(|v| v.parse::<u64>().is_ok())
+        else {
+            continue;
+        };
+        let Some(state) = lines
+            .next()
+            .and_then(|l| l.trim().strip_prefix("java.lang.Thread.State: "))
+            .and_then(|v| v.split_whitespace().next())
+        else {
+            continue;
+        };
+        let field = |key: &str, unit: &str| {
+            header.split_whitespace().find_map(|s| {
+                s.strip_prefix(key)?
+                    .strip_suffix(unit)?
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .ok()
+            })
+        };
+        let counters = field("cpu=", "ms").zip(field("elapsed=", "s"));
+        let stack = lines
+            .take_while(|l| !l.trim().is_empty())
+            .filter_map(|l| l.trim().strip_prefix("at "))
+            .take(48)
+            .collect();
+        rows.push(JavaThread {
+            name,
+            id,
+            state,
+            stack,
+            cpu: None,
+            counters,
+        });
+    }
+    rows
+}
+
+fn ranking(before: &str, after: &str) -> Result<Value, String> {
+    let mut summary = inspect_dump(after)?;
+    let first: HashMap<_, _> = threads(before)
+        .into_iter()
+        .filter_map(|t| Some((t.id, t.counters?)))
+        .collect();
+    let mut rows = threads(after);
+    for t in &mut rows {
+        if let (Some((cpu, time)), Some((c0, t0))) = (t.counters, first.get(t.id)) {
+            if time - t0 >= 0.1 && cpu >= *c0 {
+                t.cpu = Some(((cpu - c0) / (time - t0) / 10.).min(100.));
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.cpu
+            .partial_cmp(&a.cpu)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    summary["total"] = json!(rows.len());
+    rows.truncate(100);
+    summary["rows"] = json!(rows);
+    Ok(summary)
+}
+
 pub fn inspect(home: &str, pid: u32) -> Result<Value, String> {
-    inspect_dump(&run(home, "jcmd", &[&pid.to_string(), "Thread.print"])?)
+    let dump = || run(home, "jcmd", &[&pid.to_string(), "Thread.print"]);
+    let first = dump()?;
+    if !first.contains(" cpu=") {
+        return ranking("", &first);
+    }
+    thread::sleep(Duration::from_millis(800));
+    ranking(&first, &dump()?)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thread_delta_uses_identity_and_elapsed_time() {
+        let dump = |cpu| {
+            format!("\"worker\" #7 cpu={cpu}.0ms elapsed={cpu}.0s tid=1\r\n java.lang.Thread.State: RUNNABLE\r\n\tat a.Main.work(Main.java:5)\r\n\n\"worker\" #9 prio=5\n java.lang.Thread.State: WAITING\n")
+        };
+        let v = ranking(&dump(1), &dump(2)).unwrap();
+        assert_eq!(v["rows"][0]["cpu"], 0.1);
+        assert_eq!(v["rows"][0]["stack"][0], "a.Main.work(Main.java:5)");
+        assert!(v["rows"][1]["cpu"].is_null());
+    }
+    #[test]
+    fn spaces_are_optional_and_capacities_do_not_overlap() {
+        let v=counters("java.threads.live=5\nsun.gc.generation.1.name=\"old\"\nsun.gc.generation.1.space.0.used=1048576\nsun.gc.generation.1.space.0.capacity=2097152\nsun.gc.generation.1.capacity=2097152\nsun.gc.metaspace.used=524288").unwrap();
+        assert_eq!(v["old"], 1.0);
+        assert_eq!(v["committed"], 2.0);
+        assert_eq!(v["meta"], 0.5);
+        assert!(v["eden"].is_null());
+    }
     #[test]
     fn jvm_metrics_are_in_mb_and_seconds() {
         let data="java.threads.live=44\nsun.gc.generation.0.space.0.used=1048576\nsun.gc.generation.1.space.0.used=2097152\nsun.gc.collector.0.time=250\nsun.os.hrt.frequency=1000\nsun.gc.collector.1.time=250\nsun.gc.collector.1.name=G1 full collection pauses\nsun.gc.collector.1.invocations=3";
