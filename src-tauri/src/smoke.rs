@@ -19,7 +19,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let url = format!("http://{}/v1", model.local_addr()?);
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader, Read, Write};
-        for request in 0..2 {
+        for request in 0..3 {
             let (mut stream, _) = model.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -42,6 +42,11 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             reader.read_exact(&mut buf).unwrap();
             let body = String::from_utf8(buf).unwrap();
             assert_eq!(body.contains("DEV_PILOT_OK"), request == 1);
+            assert_eq!(body.contains("STDERR_OK"), request == 2);
+            assert!(!body.contains("ENV_ok"));
+            if request == 1 {
+                assert!(!body.contains("DEV_PILOT_OK "));
+            }
             let reply = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"MODEL_OK"}]}]}"#;
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
         }

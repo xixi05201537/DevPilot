@@ -1,0 +1,94 @@
+name: DevPilot Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: devpilot-stable
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Set desktop version
+        run: node scripts/release-version.mjs ${{ github.run_number }}
+      - run: npm ci
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/package-windows.ps1 -Folder artifacts
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          npx --no-install tauri build --target universal-apple-darwin --bundles app --config '{"bundle":{"active":true}}' -- --locked
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/DevPilot.app
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          mkdir -p artifacts
+          ditto -c -k --keepParent "$app" artifacts/DevPilot-macOS-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: |
+            artifacts/*.exe
+            artifacts/*.zip
+          if-no-files-found: error
+          overwrite: true
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: artifacts
+          merge-multiple: true
+      - name: Publish complete release as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$(node scripts/release-version.mjs "$GITHUB_RUN_NUMBER")"
+          cd artifacts
+          sha256sum DevPilot.exe DevPilot-Setup.exe DevPilot-Windows-x64.zip DevPilot-macOS-universal.zip > SHA256SUMS.txt
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo 'Newer main revision exists, skipping superseded build.'
+            exit 0
+          fi
+          if gh release view "$tag" --json isDraft > ../existing.json 2>/dev/null; then
+            if [[ "$(jq -r .isDraft ../existing.json)" == false ]]; then exit 0; fi
+            gh release upload "$tag" ./* --clobber
+          else
+            gh release create "$tag" ./* --draft --target "$GITHUB_SHA" --title "DevPilot $tag" --generate-notes
+          fi
+          gh release edit "$tag" --draft=false --latest

@@ -29,6 +29,34 @@ mod retry_tests {
     use super::*;
 
     #[test]
+    fn restart_rechecks_an_occupied_port_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "root": std::env::temp_dir(), "jdk":"", "args":[],
+            "service":{"dir":"@manual/port", "name":"test", "module":"", "kind":"manual", "class":"", "profile":"",
+                "port":listener.local_addr().unwrap().port(),"manual":{"command":"echo ready", "ready":""}}
+        })).unwrap();
+        let id = spec.id();
+        let mut manager = Manager::default();
+        manager.action(spec, "restart").unwrap();
+        assert_eq!(manager.slots[&id].state.phase, "retrying");
+        assert!(manager
+            .begin_upgrade(|| panic!("must not hand off while retrying"))
+            .is_err());
+        manager
+            .slots
+            .get_mut(&id)
+            .unwrap()
+            .retry
+            .as_mut()
+            .unwrap()
+            .0 = Instant::now();
+        manager.tick();
+        assert_eq!(manager.slots[&id].state.phase, "failed");
+        assert!(manager.slots[&id].retry.is_none());
+        assert!(manager.slots[&id].failure.contains("端口冲突"));
+    }
+    #[test]
     fn crash_retries_have_a_limit_and_can_be_cancelled() {
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "root": std::env::temp_dir(), "jdk":"", "args":[],
@@ -226,6 +254,7 @@ impl Spec {
             }
         }
         rt.prepare(&mut cmd, &self.jdk)?;
+        crate::studio::inject(&mut cmd, &self.root, &rt)?;
         if cmd.get_current_dir().is_none() {
             cmd.current_dir(root);
         }
@@ -318,6 +347,8 @@ pub struct Status {
     pub memory: Option<u64>,
     pub cpu: Option<f64>,
     pub health: String,
+    pub startup_ms: u64,
+    pub last_failure: String,
     pub hint: String,
     pub started: i64,
 }
@@ -336,12 +367,27 @@ struct Slot {
     proc: Option<Running>,
     retry: Option<(Instant, Spec)>,
     attempts: u8,
+    last_startup: u64,
+    failure: String,
+    crashes: VecDeque<Instant>,
     state: Status,
     logs: Logs,
+}
+fn occupied_port(spec: &Spec) -> Option<u16> {
+    spec.service
+        .port
+        .filter(|&port| port != 0 && std::net::TcpListener::bind(("127.0.0.1", port)).is_err())
 }
 impl Slot {
     fn start(&mut self, spec: Spec, task: Task) -> Result<(), String> {
         self.logs.0.lock().unwrap().hint.clear();
+        if task == Task::Run {
+            if let Some(port) = occupied_port(&spec) {
+                return Err(format!(
+                    "端口冲突 · {port} 仍被占用或不可绑定，请在端口中心核对旧进程后重试"
+                ));
+            }
+        }
         let (mut cmd, msg) = spec.command(task)?;
         self.logs.add("system", &msg);
         let (mut child, tree) = Tree::launch(&mut cmd).map_err(|e| {
@@ -417,6 +463,7 @@ impl Slot {
         Ok(())
     }
     fn fail(&mut self, err: &str) {
+        self.failure = err.into();
         self.logs.add("err", err);
         if self.proc.is_none() {
             self.state = Status {
@@ -456,7 +503,13 @@ impl Slot {
                         if rt.notify {
                             crate::system::notify(&spec.service.name);
                         }
-                        if self.attempts < rt.retries.min(10) {
+                        self.crashes.retain(|t| t.elapsed().as_secs() < 60);
+                        self.crashes.push_back(Instant::now());
+                        if rt.retries > 0 && self.crashes.len() >= 5 {
+                            self.fail(
+                                "一分钟内异常退出 5 次，已暂停自动重启，请检查日志后手动启动",
+                            );
+                        } else if self.attempts < rt.retries.min(10) {
                             self.attempts += 1;
                             let delay = rt.delay.clamp(1, 300);
                             self.logs.add(
@@ -473,6 +526,7 @@ impl Slot {
                 } else if task == Task::Install {
                     self.logs.add("system", "依赖安装完成，可以点击「启动」");
                 } else if task == Task::Build {
+                    crate::runtime::save_stamp(&spec);
                     self.logs.add("system", "编译成功");
                     if let Err(e) = self.start(spec, Task::Run) {
                         self.fail(&e)
@@ -502,6 +556,13 @@ impl Slot {
                                 "starting"
                             };
                         }
+                    }
+                    if phase == "running" && self.state.startup_ms == 0 {
+                        self.last_startup = p.since.elapsed().as_millis() as u64;
+                        self.state.startup_ms = self.last_startup;
+                    }
+                    if phase == "failed" && self.state.phase != "failed" {
+                        self.failure = "启动或编译失败，请查看本次日志".into();
                     }
                     if phase != self.state.phase {
                         self.state.phase = phase.into();
@@ -642,6 +703,14 @@ impl Manager {
         }
         slot.retry = None;
         slot.attempts = 0;
+        // Give a stopped process one tick to release its port without blocking the manager.
+        if op == "restart" && task == Task::Run && occupied_port(&spec).is_some() {
+            slot.logs
+                .add("system", "等待原进程释放端口，1 秒后重新检测");
+            slot.state.phase = "retrying".into();
+            slot.retry = Some((Instant::now() + Duration::from_secs(1), spec));
+            return Ok(());
+        }
         let result = slot.start(spec, task);
         if let Err(e) = &result {
             slot.fail(e)
@@ -871,12 +940,31 @@ impl Manager {
                 .iter()
                 .map(|(k, s)| {
                     let mut st = s.state.clone();
+                    st.startup_ms = s.last_startup;
+                    st.last_failure = s.failure.clone();
                     st.hint = s.logs.0.lock().unwrap().hint.clone();
                     (k.clone(), st)
                 })
                 .collect(),
             lines,
         )
+    }
+    pub fn begin_upgrade(
+        &mut self,
+        handoff: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.closing
+            || !self.waiting.is_empty()
+            || self
+                .slots
+                .values()
+                .any(|s| s.proc.is_some() || s.retry.is_some())
+        {
+            return Err("仍有服务、编译或等待任务，请先停止后再更新".into());
+        }
+        handoff()?;
+        self.closing = true;
+        Ok(())
     }
     pub fn shutdown(&mut self) {
         self.closing = true;

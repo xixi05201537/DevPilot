@@ -145,6 +145,182 @@ fn newer(dir: &Path, time: SystemTime) -> bool {
         && fs::read_dir(dir)
             .is_ok_and(|mut files| files.any(|f| f.is_ok_and(|e| newer(&e.path(), time))))
 }
+fn stamp(spec: &Spec) -> (std::path::PathBuf, String) {
+    use sha2::{Digest, Sha256};
+    fn visit(p: &Path, hash: &mut Sha256, depth: u8, source: bool) {
+        if depth > 16 || p.is_symlink() {
+            return;
+        }
+        if p.is_file() {
+            if source
+                || matches!(
+                    p.file_name().and_then(|v| v.to_str()),
+                    Some(
+                        "HEAD"
+                            | "pom.xml"
+                            | "gradle.properties"
+                            | "gradle.lockfile"
+                            | "libs.versions.toml"
+                            | "gradle-wrapper.properties"
+                            | "maven-wrapper.properties"
+                            | "build.gradle"
+                            | "settings.gradle"
+                            | "build.gradle.kts"
+                            | "settings.gradle.kts"
+                            | "package-lock.json"
+                            | "yarn.lock"
+                            | "pnpm-lock.yaml"
+                    )
+                )
+            {
+                hash.update(p.to_string_lossy().as_bytes());
+                if let Ok(mut file) = fs::File::open(p) {
+                    let _ = std::io::copy(&mut file, hash);
+                }
+            }
+            return;
+        }
+        let Ok(list) = fs::read_dir(p) else { return };
+        let mut files = list.flatten().map(|f| f.path()).collect::<Vec<_>>();
+        files.sort();
+        for f in files {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            if !source
+                && matches!(
+                    name.as_ref(),
+                    ".git"
+                        | "target"
+                        | "node_modules"
+                        | "build"
+                        | ".gradle"
+                        | ".idea"
+                        | "dist"
+                        | ".venv"
+                        | "logs"
+                        | "test"
+                )
+            {
+                continue;
+            }
+            visit(&f, hash, depth + 1, source || f.ends_with("src/main"));
+        }
+    }
+    let root = Path::new(&spec.root);
+    let mut h = Sha256::new();
+    h.update(&spec.jdk);
+    h.update(&spec.rt().maven);
+    visit(&root.join(".git/HEAD"), &mut h, 0, false);
+    // Follow declared local Gradle/Maven edges and common module conventions.
+    let module = root.join(&spec.service.dir);
+    let artifact = if spec.service.kind == "Maven" {
+        Some(
+            module
+                .join("target/classes")
+                .join(spec.service.class.replace('.', "/") + ".class"),
+        )
+    } else {
+        crate::scan::artifact(&module, &spec.service.kind)
+    };
+    if let Some(path) = artifact {
+        h.update(path.to_string_lossy().as_bytes());
+        if let Ok(meta) = path.metadata() {
+            h.update(meta.len().to_le_bytes());
+            if let Ok(time) = meta.modified().and_then(|v| {
+                v.duration_since(SystemTime::UNIX_EPOCH)
+                    .map_err(std::io::Error::other)
+            }) {
+                h.update(time.as_nanos().to_le_bytes());
+            }
+        }
+    }
+    let mut pending = vec![module.clone()];
+    let mut seen = std::collections::HashSet::new();
+    let mut candidates = Vec::new();
+    fn modules(dir: &Path, depth: u8, out: &mut Vec<std::path::PathBuf>) {
+        if depth > 5 || dir.is_symlink() {
+            return;
+        }
+        if dir.join("src/main").exists() {
+            out.push(dir.to_owned())
+        }
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_ref(),
+                    "target" | "build" | "node_modules" | "dist" | "logs" | "src"
+                )
+            {
+                continue;
+            }
+            modules(&e.path(), depth + 1, out);
+        }
+    }
+    modules(root, 0, &mut candidates);
+    candidates.sort();
+    for path in [
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "gradle.properties",
+        "gradle.lockfile",
+        "gradle",
+        ".mvn",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+    ] {
+        visit(&root.join(path), &mut h, 0, false)
+    }
+    while let Some(dir) = pending.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let mut declarations = String::new();
+        for file in [
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "gradle.lockfile",
+            "gradle.properties",
+        ] {
+            let path = dir.join(file);
+            visit(&path, &mut h, 0, false);
+            declarations.push_str(&fs::read_to_string(path).unwrap_or_default());
+        }
+        visit(&dir.join("src/main"), &mut h, 0, true);
+        for other in &candidates {
+            let name = other.file_name().unwrap_or_default().to_string_lossy();
+            if !seen.contains(other)
+                && (declarations.contains(name.as_ref())
+                    || ["common", "shared", "core", "base"]
+                        .iter()
+                        .any(|part| name.contains(part)))
+            {
+                pending.push(other.clone())
+            }
+        }
+    }
+    let path = root
+        .join(&spec.service.dir)
+        .join(if spec.service.kind == "Maven" {
+            "target"
+        } else {
+            "build"
+        })
+        .join(".devpilot-inputs");
+    (path, format!("{:x}", h.finalize()))
+}
+pub fn save_stamp(spec: &Spec) {
+    let (path, digest) = stamp(spec);
+    let _ = fs::write(path, digest);
+}
 pub fn should_build(spec: &Spec) -> bool {
     let s = &spec.service;
     if s.manual.is_some() || s.dir == "@web" {
@@ -169,7 +345,11 @@ pub fn should_build(spec: &Spec) -> bool {
     let Ok(time) = artifact.metadata().and_then(|m| m.modified()) else {
         return true;
     };
-    newer(&dir.join("src/main"), time)
+    let (cache, digest) = stamp(spec);
+    if let Ok(previous) = fs::read_to_string(&cache) {
+        return previous != digest;
+    }
+    let stale = newer(&dir.join("src/main"), time)
         || [root, dir.as_path()].iter().any(|d| {
             [
                 "build.gradle",
@@ -181,7 +361,11 @@ pub fn should_build(spec: &Spec) -> bool {
             ]
             .iter()
             .any(|n| newer(&d.join(n), time))
-        })
+        });
+    if !stale {
+        let _ = fs::write(cache, digest);
+    }
+    stale
 }
 pub fn diagnose(msg: &str) -> Option<&'static str> {
     let text = msg.to_lowercase();
@@ -272,6 +456,33 @@ pub fn diagnose(msg: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fingerprints_track_dependencies_and_artifact_only_for_relevant_modules() {
+        let root = std::env::temp_dir().join(format!(
+            "dp-stamp-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        fs::create_dir(&root).unwrap();
+        for module in ["api", "libfoo", "unrelated"] {
+            let src = root.join(module).join("src/main");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("File.java"), "initial").unwrap();
+        }
+        fs::write(root.join("api/pom.xml"), "<artifactId>libfoo</artifactId>").unwrap();
+        let spec:Spec=serde_json::from_value(serde_json::json!({"root":root,"jdk":"","args":[],
+            "service":{"dir":"api","name":"api","kind":"Maven","class":"Api","module":"Java","profile":""}})).unwrap();
+        let initial = stamp(&spec).1;
+        fs::write(root.join("unrelated/src/main/File.java"), "changed").unwrap();
+        assert_eq!(initial, stamp(&spec).1);
+        fs::write(root.join("libfoo/src/main/File.java"), "changed").unwrap();
+        let updated = stamp(&spec).1;
+        assert_ne!(initial, updated);
+        fs::create_dir_all(root.join("api/target/classes")).unwrap();
+        fs::write(root.join("api/target/classes/Api.class"), "artifact").unwrap();
+        assert_ne!(updated, stamp(&spec).1);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn hints() {
         for msg in [

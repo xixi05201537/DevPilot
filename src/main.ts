@@ -6,6 +6,8 @@ import './style.css'
 import './themes.css'
 import './theme'
 import {
+  Sparkles,
+  Copy,
   ChevronUp,
   Ellipsis,
   Pencil,
@@ -49,6 +51,8 @@ import {
   PackagePlus,
 } from 'lucide-static'
 const icons: Record<string, string> = {
+  Sparkles,
+  Copy,
   ChevronUp,
   Ellipsis,
   Pencil,
@@ -91,6 +95,8 @@ const icons: Record<string, string> = {
   WrapText,
   PackagePlus,
 }
+// All WebViews share this entry point, including mini and detached logs.
+window.addEventListener('contextmenu', event => event.preventDefault(), true)
 const source = (window as any).__logSource
 const app = source ? createApp(MergedLogs,{sources:[source],title:source.title,standalone:true,onClose:()=>window.close()}) : createApp(location.search.includes('mini=1') ? Mini : App)
 app.component('Icon', ({ n }: { n: string }) => h('i', { class: 'icon', innerHTML: icons[n] }))

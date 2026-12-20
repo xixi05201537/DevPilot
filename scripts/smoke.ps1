@@ -1,5 +1,7 @@
 # Run from the repository root with pwsh -File scripts/smoke.ps1
 $ErrorActionPreference = 'Stop'
+node --check src-tauri/tests/ui.js
+if($LASTEXITCODE) { throw 'Invalid desktop test script' }
 $gradle = Get-ChildItem "$HOME\.gradle\wrapper\dists\gradle-8.7-bin\*\gradle-8.7\bin\gradle.bat" | Select-Object -First 1
 if (!$gradle) { $gradle = Get-Item (Get-Command gradle.bat).Source }
 $base = Join-Path (Get-Location) ('src-tauri\target\smoke ' + [guid]::NewGuid().ToString('N'))

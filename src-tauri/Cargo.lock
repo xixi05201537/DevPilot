@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "devpilot"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "chrono",
  "dunce",
@@ -602,8 +602,10 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",

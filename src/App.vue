@@ -4,7 +4,13 @@ import MergedLogs from './MergedLogs.vue'
 import { utility,launchService,defaults,type Profile,type Policy,type Stats } from './runtime'
 import { chooseTheme,themes,setColor,channels } from './theme'
 import Hub from './Hub.vue'
-import { diagnostics,readEndpoint,autoAnalysis } from './diagnostics'
+import JvmMetrics from './JvmMetrics.vue'
+import {studio,plans,templates,policyFor,scopeKey} from './studio'
+import LaunchPanel from './LaunchPanel.vue'
+import DependencyMap from './DependencyMap.vue'
+import DiagnosisDrawer from './DiagnosisDrawer.vue'
+import {drawer,diagnose,reports,readLogSelection} from './logDiagnosis'
+import { readEndpoint,autoAnalysis } from './diagnostics'
 import Preferences from './Preferences.vue'
 import ProjectPicker from './ProjectPicker.vue'
 import { importedGroups, effectiveImports, memberIds, qualify, runGroup, cyclic, type Source, type GroupData } from './groups'
@@ -41,6 +47,7 @@ type Project = GroupData & {
   sorted?: boolean
 }
 type Status = Stats & {
+  startup_ms?:number;last_failure?:string;
   phase: string
   pid: number | null
   seconds: number
@@ -49,12 +56,17 @@ type Status = Stats & {
 }
 type Line = { seq: number; time: string; kind: string; text: string }
 const load = (key: string) => localStorage.getItem(key) || ''
-const hub=ref('')
+const hub=ref(''),jvm=ref(false)
+const previousPage=ref('')
+function settingsPage(show:boolean){
+ if(show){if(hub.value!=='settings')previousPage.value=hub.value;hub.value='settings';max.value=false}
+ else hub.value=previousPage.value
+}
 const prefs=ref<InstanceType<typeof Preferences>>()
 const stars=ref<string[]>(JSON.parse(load('stars')||'[]'))
 const recent=ref<string[]>(JSON.parse(load('recent')||'[]'))
 const trend=ref<number[][]>([])
-const reports=ref<Record<string,string>>({})
+
 const git=ref('')
 function star(id:string){stars.value=stars.value.includes(id)?stars.value.filter(x=>x!==id):[id,...stars.value];localStorage.stars=JSON.stringify(stars.value)}
 function remember(id:string){if(!id)return;recent.value=[id,...recent.value.filter(x=>x!==id)].slice(0,24);localStorage.recent=JSON.stringify(recent.value)}
@@ -150,7 +162,7 @@ async function toggleWrap() {
   localStorage.setItem('logWrap', wrap.value ? 'on' : 'off')
   await nextTick()
   if (output.value) output.value.scrollLeft = 0
-  if (follow.value) await bottom()
+  if (follow.value && !selectingLogs()) await bottom()
 }
 const tree = computed(() => projects.value.map(p => {
   const entries=[...(visible.value.get(p.root) || [])].sort((a,b)=>Number(stars.value.includes(p.root+'|'+b.dir))-Number(stars.value.includes(p.root+'|'+a.dir)))
@@ -165,7 +177,34 @@ const catalog = computed(()=>new Map(projects.value.flatMap(p=>p.services.map(s=
   const id=p.root+'|'+s.dir
   return [id,{p,s,id,title:p.name+' / '+s.name}] as const
 }))))
-const merged = ref<{title:string;sources:Source[]}>()
+const merged = ref<{title:string;sources:Source[];history?:boolean}>()
+const approval=ref<any>()
+async function answerMcp(accept:boolean){if(!approval.value)return;const {request}=approval.value;approval.value=null;await invoke('group_reply',{request,error:accept?'':'用户拒绝操作'})}
+const launcher=ref(''),planName=ref(''),templateName=ref(''),removalInfo=ref(''),scanDiff=ref('')
+const aggregate=ref(true),launchChoice=ref('start')
+function savePlan(g:typeof groupRows.value[number]){
+ const name=planName.value.trim()||g.name
+ const ids=g.items.map(i=>i.id)
+ const env=projects.value.filter(p=>g.items.some(i=>i.p.root===p.root)).map(p=>({name:p.name,root:p.root,jdk:p.jdk,mode:p.profileConfig?.mode||'',node:p.profileConfig?.node||'',maven:p.profileConfig?.maven||''}))
+ const data={name,ids,env,group:g.entry.group,current:ids.includes(activeId.value)?activeId.value:ids[0],flat:flat.value,wrap:wrap.value,search:search.value,filter:filter.value,log:logFilter.value,errors:errorsOnly.value,expanded:expanded.value,aggregate:aggregate.value,layout:awaitLayout()}
+ plans.value=[JSON.parse(JSON.stringify(data)),...plans.value.filter(p=>p.name!==name)];notify('工作区已保存 · '+name);planName.value=''
+}
+function awaitLayout(){return {width:window.innerWidth,height:window.innerHeight}}
+async function launchPlan(p:any,op:string){
+ const items=p.ids.map((id:string)=>catalog.value.get(id));if(items.some((i:any)=>!i))return notify('工作区含已移除的服务，请重新保存')
+ launcher.value='';openById(p.current);await nextTick();flat.value=p.flat;wrap.value=p.wrap;filter.value=p.filter;search.value=p.search;logFilter.value=p.log;errorsOnly.value=p.errors;expanded.value=[...p.expanded];localStorage.logWrap=p.wrap?'on':'off'
+ if(p.layout)invoke('resize_main',p.layout).catch(()=>{})
+ if(op==='start'){
+ for(const e of p.env){const owner=projects.value.find(v=>v.root===e.root);if(owner){owner.profileConfig??=defaults();Object.assign(owner.profileConfig,{mode:e.mode,node:e.node,maven:e.maven});owner.jdk=e.jdk}}
+ persist();try{await runGroup(p.group,'start',items);await poll()}catch(e){notify(String(e))}}
+ if(p.aggregate)merged.value={title:p.name,sources:items}
+}
+function saveTemplate(){const p=project.value;if(!p)return;const name=templateName.value.trim()||p.name
+ const commands=p.services.filter(s=>s.manual).map(s=>({name:s.name,command:s.manual!.command,ready:s.manual!.ready}));const rules=p.services.filter(s=>!s.manual).map(s=>({name:s.name,kind:s.kind,profile:s.profile,heap:s.heap,policy:s.policy}))
+ templates.value=[{name,commands,rules},...templates.value.filter(t=>t.name!==name)];notify('模板已保存');templateName.value=''}
+function applyTemplate(t:any){const p=project.value;if(!p)return notify('请选择项目');for(const s of p.services){const rule=t.rules.find((r:any)=>r.name===s.name&&r.kind===s.kind);if(rule&&!s.manual)Object.assign(s,JSON.parse(JSON.stringify(rule)))}
+ for(const c of t.commands){if(p.services.some(s=>s.name===c.name))continue;p.services.push({dir:'@manual/'+crypto.randomUUID(),name:c.name,kind:'Shell',class:'',module:'模板',profile:'',heap:null,port:null,extra:null,jar:null,manual:{command:c.command,ready:c.ready,mcp:false}})}persist();launcher.value='';notify('已应用同名服务规则和缺少的手动命令，请核对配置')}
+function command(id:string,op:string){launcher.value='';openById(id);const i=catalog.value.get(id);if(!i)return;if(op==='历史日志'){merged.value={title:i.title,sources:[i],history:true};return}const action=({'启动':'start','重启':'restart','停止':'stop'} as Record<string,string>)[op];if(action)act(action,[i.s])}
 function mergeSelection() {
   merged.value={title:project.value!.name,sources:chosen.value.map(s=>({id:key(s),title:project.value!.name+' / '+s.name}))}
 }
@@ -187,7 +226,11 @@ async function controlGroup(g:(typeof groupRows.value)[number],op:string) {
   if(running.value || (op!=='stop' && g.missing)) return
   running.value=true
   try {
-    await runGroup(g.entry.group,op,g.items)
+    if(op==='failed'){
+      const failures=g.items.filter(i=>i.phase==='failed');const keys=failures.map(i=>i.id);const deps=g.entry.group.depends||{}
+      if(failures.some(i=>deps[i.id]?.some(k=>!keys.includes(k)&&states.value[k]?.phase!=='running')))throw Error('请先恢复未就绪的上游')
+      await runGroup({...g.entry.group,members:keys,depends:Object.fromEntries(keys.map(k=>[k,(deps[k]||[]).filter(d=>keys.includes(d))]))},'restart',failures)
+    }else await runGroup(g.entry.group,op,g.items)
     if(op!=='stop')g.items.forEach(i=>remember(i.id))
     await poll()
   } catch(e) {notify(String(e))}
@@ -304,6 +347,7 @@ function confirmRemoval(p: Project) {
   projectMenu.value = undefined
   dialog('remove')
   removal.value = p
+  removalInfo.value='';invoke<any>('log_settings',{settings:null}).then(v=>{if(removal.value===p)removalInfo.value=v.projects[p.root]||v.directory}).catch(()=>{})
   nextTick(() => cancelRemove.value?.focus())
 }
 const removal = ref<Project>()
@@ -492,6 +536,7 @@ async function inspect(p: string) {
       }
     }
     defaultOrder(found)
+    scanDiff.value=old?[...found.services.map(n=>{const prior=old.services.find(o=>o.dir===n.dir);return !prior?'新增 '+n.name:prior.class!==n.class||prior.name!==n.name||prior.port!==n.port?'变更 '+prior.name+' → '+n.name+' · '+(prior.port??'—')+' → '+(n.port??'—'):''}),...old.services.filter(o=>!found.services.some(n=>o.dir===n.dir)).map(o=>'移除 '+o.name)].filter(Boolean).join('；')||'服务、入口和主端口未变化':''
     preview.value = found
   } catch (e) {
     problem.value = String(e)
@@ -627,6 +672,7 @@ function toggle(id:string,g: string) {
 }
 const cursor = ref(0)
 let reading = false
+function selectingLogs(){const sel=window.getSelection();return sel&&!sel.isCollapsed&&output.value?.contains(sel.anchorNode)}
 async function poll() {
   if (reading) return
   reading = true
@@ -634,12 +680,12 @@ async function poll() {
     after = cursor.value
   try {
     const [status, lines] = await invoke<[Record<string, Status>, Line[]]>('snapshot', {
-      id: paused.value || batch.value ? '' : id,
+      id: paused.value || batch.value || selectingLogs() ? '' : id,
       after,
     })
     observeStates(status)
     states.value = status
-    if (id === activeId.value && after === cursor.value && !paused.value && lines.length) {
+    if (id === activeId.value && after === cursor.value && !paused.value && !selectingLogs() && lines.length) {
       cursor.value = lines.at(-1)!.seq
       const next = logs.value.slice()
       for (const l of lines) {
@@ -660,6 +706,7 @@ async function bottom() {
   if (output.value) output.value.scrollTop = output.value.scrollHeight
 }
 watch(activeId, () => {
+  jvm.value=false
   cursor.value = 0
   logs.value = []
   paused.value = false
@@ -676,7 +723,7 @@ watch(
   },
 )
 watch(root, () => { groupSearch.value = '' })
-watch([batch,hub], () => {
+watch([batch,hub,jvm], () => {
   if (!batch.value && !hub.value) bottom()
 })
 async function act(op: string, items: Service[]) {
@@ -734,16 +781,28 @@ function changeTarget(id:string){
 function openById(id:string){const item=catalog.value.get(id);if(item){hub.value='';open(item.s,item.p)}}
 async function updateGit(){const folder=root.value;if(!folder)return;try{const data=await utility<{branch:string;changed:number}>('git',{root:folder});if(folder===root.value)git.value=data?.branch?'⑂ '+data.branch+(data.changed?' · '+data.changed+' 项更改':''):''}catch{if(folder===root.value)git.value=''}}
 watch(root,()=>{git.value='';updateGit()},{immediate:true})
-async function analyze(id:string,automatic=false){
- if(!id||reports.value[id]==='正在分析…')return
- reports.value[id]='正在分析…'
- try{const [,lines]=await invoke<[unknown,Line[]]>('snapshot',{id,after:0});const text=lines.slice(-80).map(l=>l.text).join('\n');reports.value[id]=await diagnostics<string>('analyze',{text,automatic})}catch(e){reports.value[id]=String(e)}
+function analyzeVisible(){
+ if(jvm.value){jvm.value=false;nextTick(analyzeVisible);return}
+ if(!output.value||!selected.value)return
+ try{
+  const {lines,source}=readLogSelection(output.value)
+  window.getSelection()?.removeAllRanges()
+  diagnose(activeId.value,selected.value.name,source,lines)
+ }catch(e){notify(String(e))}
 }
+async function analyzeFailed(id:string){
+ try{
+  const [,lines]=await invoke<[unknown,Line[]]>('snapshot',{id,after:0})
+  const item=catalog.value.get(id)
+  if(item&&lines.length)await diagnose(id,item.title,'启动失败',lines,true)
+ }catch(e){notify(String(e))}
+}
+function configureModel(id:string){merged.value=undefined;openById(id);prefs.value?.open('ai')}
 function observeStates(data:Record<string,Status>){
  for(const [id,st] of Object.entries(data)){
  const old=states.value[id]
  if(st.started && st.started!==old?.started)remember(id)
- if(st.phase==='failed' && old?.phase!=='failed' && autoAnalysis.value)analyze(id,true)
+ if(st.phase==='failed' && old?.phase!=='failed'){const owner=catalog.value.get(id)?.p.root;if(owner&&!policyFor(owner).block&&(scopeKey(owner)?policyFor(owner).auto:autoAnalysis.value))analyzeFailed(id)}
  }
 }
 function restore(data:any){
@@ -752,10 +811,12 @@ function restore(data:any){
  for(const p of data.portable?[]:data.projects||[]){
  if(!p.root||!p.name||!Array.isArray(p.services)||!p.services.length||!Array.isArray(p.groups)||p.services.some((s:Service)=>!s.name||!s.dir))throw Error('项目配置无效')
  if(projects.value.some(x=>x.root===p.root)||added.some(x=>x.root===p.root))continue
+ delete p.permissions
  if(p.profileConfig)p.profileConfig.env=defaults().env
- for(const s of p.services)if(s.manual)s.manual.mcp=false
+ for(const s of p.services){delete s.runtime;if(s.manual)s.manual.mcp=false}
  added.push(p)
  }
+ if(!data.portable){for(const [list,items] of [[plans,data.plans],[templates,data.templates]] as const){if(Array.isArray(items))for(const item of items)if(item?.name&&!list.value.some(p=>p.name===item.name))list.value.push(item)}}
  projects.value.push(...added)
  if(!project.value&&added.length)switchProject(added[0].root)
  if(data.theme==='custom' && data.palette){
@@ -796,6 +857,10 @@ async function mcpEdit(data:GroupEdit){
  await invoke('group_reply',{request:data.request,error})
 }
 onMounted(() => {
+  listen<any>('mcp-approval',({payload})=>{
+    if(approval.value){invoke('group_reply',{request:payload.request,error:'已有待确认请求'});return}
+    approval.value=payload;window.setTimeout(()=>{if(approval.value?.request===payload.request)answerMcp(false)},28500)
+  })
   readEndpoint().catch(()=>{autoAnalysis.value=false})
   listen<GroupEdit>('mcp-group-edit',({payload})=>mcpEdit(payload))
   window.addEventListener('focus',updateGit)
@@ -827,6 +892,8 @@ onMounted(() => {
     }
   }, 1000)
   window.addEventListener('keydown', (e) => {
+    if(drawer.value)return
+    if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'&&!modal.value&&!document.querySelector('.overlay')){e.preventDefault();launcher.value='command';return}
     if (e.key === 'Escape' && !pending.value) {
       if(e.defaultPrevented)return
       if(merged.value) { merged.value=undefined; return }
@@ -851,6 +918,9 @@ onMounted(() => {
 
 <template>
   <div class="app" :class="{ busy: running, compact:workbench.compact }" @click="viewMenu = false">
+    <Teleport to="body"><div v-if="approval" class="overlay" style="z-index:999"><div class="modal"><h2>允许 MCP 执行本次操作？</h2><b>{{approval.name}}</b><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{JSON.stringify(approval.args,null,2)}}</pre><small>30 秒内未确认将自动拒绝</small><div class="bar actions"><button @click="answerMcp(false)">拒绝</button><button class="primary end" @click="answerMcp(true)">允许一次</button></div></div></div></Teleport>
+    <DiagnosisDrawer @configure="configureModel"/>
+    <LaunchPanel v-if="launcher" :mode="launcher" :catalog="catalog" :states="states" @close="launcher=''" @launch="launchPlan" @template="applyTemplate" @command="command"><div v-if="project" class="bar"><input v-model="templateName" :placeholder="project.name"/><button @click="saveTemplate">保存当前项目为模板</button></div></LaunchPanel>
     <aside :inert="!!modal || !!projectMenu || !!merged">
       <header>
         <svg width="34" height="34" viewBox="0 0 36 36">
@@ -862,14 +932,15 @@ onMounted(() => {
         <Icon n="PanelsTopLeft" />工作台
       </button>
       <button
-        :class="{ active: batch }"
+        :class="{ active: batch && !hub }"
         @click="showBatch('services')"
       >
         <Icon n="Boxes" />批量管理<span class="end">{{ list.length }}</span>
       </button>
-      <button class="tools-entry" :class="{active:!!hub}" @click="batch=false;max=false;hub=hub||'overview'"><Icon n="Activity"/>开发工具</button>
+      <button class="tools-entry" :class="{active:!!hub&&hub!=='settings'}" @click="batch=false;max=false;hub='overview'"><Icon n="Activity"/>资源中心</button>
       <div class="caption">
         项目
+        <button class="open-plans" title="工作区与模板" @click="launcher='plans'">工作区</button><button class="open-plans" title="命令面板 Ctrl / Cmd + K" @click="launcher='command'"><Icon n="Terminal"/></button>
         <div
           class="view-menu end"
           @click.stop
@@ -935,11 +1006,11 @@ onMounted(() => {
           </template>
         </template>
       </div>
-      <Preferences :stars="stars" @restore="restore" ref="prefs" :projects="projects" :current="root" />
-      <button class="add" @click="dialog('import')"><Icon n="FolderInput" />导入项目</button>
+      <div id="settings-links"></div>
     </aside>
-    <Hub v-if="hub" :key="activeId" :inert="!!modal || !!projectMenu || !!merged" :tab="hub" :project="project" :service="selected" :projects="projects" :states="states" :has-logs="logs.length>0" :recent="recent" :stars="stars" :trend="trend" :report="reports[activeId]||''" @close="hub=''" @save="persist" @select="changeTarget" @tab-change="hub=$event" @open="openById" @star="star" @analyze="analyze(activeId)"/>
-    <main v-else-if="project && selected" :inert="!!modal || !!projectMenu || !!merged">
+    <Preferences ref="prefs" :visible="hub==='settings'" :current="root" :active-id="activeId" :inactive="!!modal||!!projectMenu||!!merged" :stars="stars" :projects="projects" @select="changeTarget" @save="persist" @restore="restore" @navigate="settingsPage"/>
+    <Hub v-if="hub && hub!=='settings'" :inert="!!modal||!!projectMenu||!!merged" :tab="hub" :projects="projects" :states="states" :recent="recent" :stars="stars" :trend="trend" @close="hub=''" @tab-change="hub=$event" @open="openById" @star="star"/>
+    <main v-else-if="!hub && project && selected" :inert="!!modal || !!projectMenu || !!merged">
       <header>
         <template v-if="batch">
           <Icon n="Boxes" /><b>批量管理</b><Icon n="ChevronRight" />
@@ -956,13 +1027,13 @@ onMounted(() => {
         <template v-if="!batch">
           <div class="bar quick-tools">
             <select aria-label="切换环境" :value="project.profileConfig?.mode||''" @change="changeProfile(($event.target as HTMLSelectElement).value)"><option value="">继承环境</option><option v-for="m in ['local','dev','test']" :key="m">{{m}}</option></select>
-            <button @click="hub='runtime'">运行环境</button><button @click="hub='policy'">服务策略</button>
-            <button @click="hub='ai'">故障诊断</button>
+            <button title="打开当前服务策略" @click="prefs?.open('policy')"><Icon n="Settings2"/>服务策略</button>
+            <button v-if="!selected.manual && selected.dir!=='@web'" class="jvm-tab" :aria-pressed="jvm" @click="jvm=!jvm"><Icon :n="jvm?'Terminal':'Activity'"/>{{jvm?'返回运行日志':'JVM 监控'}}</button>
             <small v-if="git" class="branch" :title="git">{{git}}</small>
             <button class="end" @click="quick('code')">VS Code</button><button title="打开项目目录" @click="quick('folder')"><Icon n="Folder"/></button>
             <button title="打开终端" @click="quick('terminal')"><Icon n="Terminal"/></button><button title="浏览器打开" :disabled="!selected.port" @click="quick('browser')"><Icon n="Eye"/></button>
           </div>
-          <button class="diagnostic" v-if="status?.hint && phase(selected)!=='running'" @click="hub='ai'">{{status.hint}}</button>
+          <button class="diagnostic" v-if="status?.hint && phase(selected)!=='running'" @click="reports[activeId]?drawer=reports[activeId]:analyzeVisible()">{{status.hint}}</button>
           <div class="bar hero">
             <div class="logo"><Icon n="Box" /></div>
             <div class="name">
@@ -1010,6 +1081,7 @@ onMounted(() => {
               <Icon n="Hammer" />编译并{{ live(selected) ? '重启' : '启动' }}
             </button>
           </div>
+          <small v-if="status?.startup_ms||status?.last_failure" class="startup-note">上次启动 {{status.startup_ms? (status.startup_ms/1000).toFixed(1)+' 秒':'—'}}　{{status.last_failure?'最近失败 · '+status.last_failure:''}}</small>
           <div class="metrics">
             <div v-for="stat in stats" :key="stat.n">
               <div>
@@ -1036,7 +1108,11 @@ onMounted(() => {
               <small>{{ k }}</small><code :title="String(v || '—')">{{ v || '—' }}</code>
             </div>
           </div>
-          <section class="console" :class="{ max }">
+          <section v-if="jvm" class="service-jvm">
+            <div class="bar"><Icon n="Activity"/><b>JVM 监控</b><small>{{selected.name}}</small></div>
+            <JvmMetrics :pid="phase(selected)==='building'?null:status?.pid" :jdk="project.jdk"/>
+          </section>
+          <section v-else class="console" :class="{ max }">
             <div class="bar">
               <Icon n="Terminal" /><b>运行日志</b><span>{{ selected.name }}</span>
               <label class="search end"
@@ -1044,6 +1120,8 @@ onMounted(() => {
               /></label>
               <button
                 title="高级搜索" @click="merged={title:selected.name,sources:[{id:activeId,title:selected.name}]}" >.*</button>
+              <button class="ai-trigger" title="AI 诊断 · 发送选中内容，未选中时发送当前筛选日志" aria-label="AI 诊断" @mousedown.prevent @click="analyzeVisible"><Icon n="Sparkles"/>AI 诊断</button>
+              <button v-if="reports[activeId]" title="查看上次诊断" @click="drawer=reports[activeId]">{{reports[activeId].pending?'分析中…':'结果'}}</button>
               <button title="独立日志窗口" @click="detach"><Icon n="PanelsTopLeft"/></button>
               <button @click="toggleWrap"
                 :aria-pressed="wrap"
@@ -1140,6 +1218,10 @@ onMounted(() => {
                   <button class="primary" :disabled="running || !!g.missing || g.items.every(i=>i.busy)" @click="controlGroup(g,'start')"><Icon n="Play" />启动组合</button>
                 </div>
               </div>
+              <details class="group-plan"><summary>启动依赖与工作区 · {{g.ready}} / {{g.items.length}}</summary>
+              <DependencyMap :items="g.items" :depends="g.entry.group.depends"/>
+              <div class="bar"><select v-model="launchChoice"><option value="start">跳过已运行服务</option><option value="restart">全部重启</option><option value="failed">只重试失败节点</option></select><button :disabled="!!g.missing||running||(launchChoice==='failed'&&!g.items.some(i=>i.phase==='failed'))" @click="controlGroup(g,launchChoice)">执行</button></div>
+              <div class="bar"><input v-model="planName" :placeholder="g.name"/><label><input v-model="aggregate" type="checkbox"/> 聚合日志</label><button :disabled="!!g.missing" @click="savePlan(g)">保存工作区</button><button @click="launcher='plans'">恢复工作区</button></div></details>
               <small v-if="g.missing" class="error missing-member">{{g.missing}} 个成员不可用，请编辑组合或重新导入项目。</small>
               <div class="bar group-members">
                 <div v-for="i in g.items" :key="i.id" class="member-chip">
@@ -1235,7 +1317,7 @@ onMounted(() => {
         </footer>
       </div>
     </main>
-    <main v-else class="empty">
+    <main v-else-if="!hub" class="empty">
       <div>
         <div class="logo"><Icon n="FolderInput" /></div>
         <h1>拖入项目文件夹</h1>
@@ -1243,7 +1325,7 @@ onMounted(() => {
         <button class="primary" @click="dialog('import')"><Icon n="Plus" />导入本地项目</button>
       </div>
     </main>
-    <MergedLogs v-if="merged" :sources="merged.sources" :title="merged.title" @close="merged=undefined" />
+    <MergedLogs v-if="merged" :history="merged.history" :sources="merged.sources" :title="merged.title" @close="merged=undefined" />
     <div v-if="projectMenu" class="project-menu-layer" @click.self="projectMenu=undefined" @contextmenu.prevent="projectMenu=undefined">
       <div ref="menuBox" class="project-menu" :style="{left:projectMenu.left+'px', top:projectMenu.top+'px'}">
         <button @click="showBatch('services', projectMenu.p)"><Icon n="Boxes" />批量管理</button>
@@ -1290,6 +1372,7 @@ onMounted(() => {
         </form>
         <template v-else-if="modal === 'remove' && removal">
           <div class="remove-target"><b>{{ removal.name }}</b><small>{{ removal.root }}</small></div>
+          <small>日志目录　{{removalInfo||'—'}}<br/>MCP　{{prefs?.allowed().includes(removal.root)?'已授权':'未启用或未授权'}}</small>
           <p>只移除 DevPilot 中的项目、启动配置和组合，并撤销该项目的 MCP 授权。</p>
           <p class="summary">本地项目文件和已有日志都会保留。之后可以重新导入项目。</p>
           <p v-if="busyServices.length" class="warn">请先停止这些服务再移除项目。{{ busyServices.map(s => s.name).join('、') }}</p>
@@ -1327,7 +1410,7 @@ onMounted(() => {
         </template>
         <template v-else-if="modal === 'import'">
           <template v-if="preview">
-            <small>{{ preview.root }}</small>
+            <small>{{ preview.root }}</small><small v-if="scanDiff" class="scan-diff">{{scanDiff}}</small>
             <div class="summary">
               识别到 {{ preview.services.length }} 个服务、{{ effectiveImports(preview).length }} 个可用的 VS Code
               启动组合

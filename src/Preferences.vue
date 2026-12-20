@@ -5,14 +5,31 @@ import { theme, themes, chooseTheme, channels, palette, setColor, resetPalette }
 import { effectiveImports, type GroupData } from './groups'
 import { launchService,type BasicProject } from './runtime'
 import { workbench } from './workbench'
+import {grants,studio} from './studio'
+import Diagnostics from './Diagnostics.vue'
+import ServiceSettings from './ServiceSettings.vue'
+import Updates from './Updates.vue'
+import {monitorUpdates,latest,updating} from './updates'
 import Migration from './Migration.vue'
 import ShortcutEditor from './ShortcutEditor.vue'
-const emit=defineEmits<{restore:[data:any]}>()
-const props = defineProps<{ stars:string[]; projects: (GroupData & BasicProject)[]; current: string }>()
+const emit=defineEmits<{restore:[data:any];navigate:[show:boolean];select:[id:string];save:[]}>()
+const props = defineProps<{ stars:string[]; projects: (GroupData & BasicProject)[]; current:string; activeId:string;visible:boolean;inactive:boolean }>()
 type LogSettings = { enabled: boolean; directory: string; projects: Record<string,string>; maxMb: number; retentionDays:number; projectMaxMb: Record<string,number | ''> }
 const logs = ref<LogSettings>()
 const logProject = ref('')
-const tabs = { desktop: '桌面', work: '工作台', appearance: '外观', logs: '日志存储', migration:'配置迁移', mcp: 'MCP' }
+const tabs = {desktop:'桌面',work:'工作台',appearance:'外观',logs:'日志存储',runtime:'运行环境',policy:'服务策略',ai:'AI 模型',mcp:'MCP',migration:'配置迁移',update:'更新'}
+const sections=[
+ {title:'通用',items:['desktop','work','appearance','logs']},
+ {title:'项目与服务',items:['runtime','policy']},
+ {title:'AI 与集成',items:['ai','mcp']},
+ {title:'系统',items:['migration','update']},
+] as const
+const owner=computed(()=>props.projects.find(p=>p.root===props.current))
+const service=computed(()=>owner.value?.services.find(s=>props.current+'|'+s.dir===props.activeId))
+function selectProject(root:string){
+ const first=props.projects.find(p=>p.root===root)?.services[0]
+ if(first)emit('select',root+'|'+first.dir)
+}
 const tab = ref<keyof typeof tabs>('desktop')
 function switchTab(next: keyof typeof tabs) {
   if (tab.value === next) return
@@ -48,8 +65,7 @@ async function saveLogs() {
   } catch(e) { problem.value = String(e) }
   finally { saving.value = false }
 }
-const visible = ref(false),
-  shortcut = ref(''),
+const shortcut = ref(''),
   startup = ref(false),
   busy = ref(false),
   problem = ref(''),
@@ -58,12 +74,17 @@ const enabled = ref(false),
   key = ref(''),
   wanted = ref(localStorage.getItem('mcpEnabled') === 'true')
 const allowed = ref<string[]>(JSON.parse(localStorage.getItem('mcpProjects') || '[]'))
+const audit=ref<any[]>([])
+async function readAudit(){audit.value=await studio('audit')}
+const categories={files:'目录',logs:'读日志',control:'启停',edit:'编辑组合',confirm:'写操作需确认'}
+function permit(root:string,k:string,enabled:boolean){grants.value[root]={...grants.value[root],[k]:enabled};sync()}
 const approved = computed(() => props.projects.filter((p) => allowed.value.includes(p.root)))
 const endpoint = 'http://127.0.0.1:38471/mcp'
-const open = () => {
-  tab.value = 'desktop'
-  visible.value = true
-  message.value = ''
+function open(next:keyof typeof tabs='desktop'){
+  problem.value=message.value=''
+  if(next==='logs'&&tab.value==='logs')loadSettings()
+  switchTab(next)
+  emit('navigate',true)
 }
 const action = (action: string) => invoke('window_action', { action })
 async function changeBoot(e: Event) {
@@ -85,7 +106,7 @@ function sync(reset = false) {
     try {
       key.value = await invoke<string>('configure_mcp', {
         enabled: wanted.value,
-        projects: approved.value.map(({groupOverrides, ...p}) => ({...p, services:p.services.map(s=>launchService(p,s)),groups:effectiveImports({...p, groupOverrides})})),
+        projects: approved.value.map(({groupOverrides, ...p}) => ({...p, permissions:grants.value[p.root]||{}, services:p.services.map(s=>launchService(p,s)),groups:effectiveImports({...p, groupOverrides})})),
         reset,
       })
       enabled.value = !!key.value
@@ -115,6 +136,7 @@ async function copy(value: string, what: string) {
   }
 }
 onMounted(async () => {
+  monitorUpdates()
   shortcut.value = await invoke<string>('shortcut').catch(() => '')
   startup.value = await invoke<boolean>('autostart').catch(() => false)
   if (wanted.value) sync()
@@ -135,28 +157,43 @@ watch(
 defineExpose({ open, synced:()=>queue, allowed:()=>enabled.value?approved.value.map(p=>p.root):[] })
 </script>
 <template>
-  <div class="settings-section">
+  <Teleport defer to="#settings-links"><div class="settings-section">
+    <button v-if="latest?.newer" class="new-release" @click="open('update')"><Icon n="ArrowDownToLine"/>{{updating?'正在更新':'发现新版本'}} {{latest.version}}</button>
     <button title="迷你启动窗" @click="action('toggle')">
       <Icon n="PanelsTopLeft" />快速启动<small class="end" :title="shortcut">{{ shortcut.replaceAll(' ', '') }}</small>
     </button>
-    <button title="桌面与 MCP 设置" @click="open">
+    <button title="设置" :class="{active:visible}" @click="open()">
       <Icon n="Settings2" />设置<i
         class="dot end"
         :class="problem ? 'failed' : enabled ? 'running' : ''"
       />
     </button>
-  </div>
-  <Teleport to="body">
-    <div v-if="visible" class="overlay" @click.self="visible = false" @keydown.esc="visible = false">
-      <div class="modal preferences">
-        <div class="bar">
-          <h2>设置</h2>
-          <button title="关闭设置" class="end" @click="visible = false"><Icon n="X" /></button>
+  </div></Teleport>
+  <main v-if="visible" :inert="inactive" class="preferences hub">
+    <header><Icon n="Settings2"/><b>设置</b><Icon n="ChevronRight"/>{{tabs[tab]}}
+      <button title="关闭设置" class="end" @click="emit('navigate',false)"><Icon n="ArrowLeft"/>返回</button>
+    </header>
+    <div class="settings-grid">
+      <nav aria-label="设置分类">
+        <section v-for="group in sections" :key="group.title"><small>{{group.title}}</small>
+          <button v-for="id in group.items" :key="id" :aria-pressed="tab===id" @click="switchTab(id)">{{tabs[id]}}</button>
+        </section>
+      </nav>
+      <section class="hub-body" :key="tab">
+        <div class="bar"><h2>{{tabs[tab]}}</h2>
+          <select v-if="tab==='policy' && owner" class="end" aria-label="选择服务" :value="activeId" @change="emit('select',($event.target as HTMLSelectElement).value)">
+            <optgroup v-for="p in projects" :key="p.root" :label="p.name"><option v-for="s in p.services" :key="s.dir" :value="p.root+'|'+s.dir">{{p.name}} / {{s.name}}</option></optgroup>
+          </select>
+          <select v-if="(tab==='runtime'||tab==='ai')&&owner" class="end" aria-label="选择项目" :value="current" @change="selectProject(($event.target as HTMLSelectElement).value)">
+            <option v-for="p in projects" :key="p.root" :value="p.root">{{p.name}}</option>
+          </select>
         </div>
-        <div class="import-modes" aria-label="设置分类">
-          <button v-for="(name, id) in tabs" :key="id" :class="{chosen:tab===id}" :aria-pressed="tab===id" @click="switchTab(id)">{{ name }}</button>
-        </div>
-        <template v-if="tab==='appearance'">
+        <Diagnostics v-if="tab==='ai'" :key="current" :root="current"/>
+        <template v-else-if="tab==='runtime'||tab==='policy'">
+          <ServiceSettings v-if="owner&&service" :key="activeId" :project="owner" :service="service" :tab="tab" @save="emit('save')"/>
+          <small v-else>请先通过左侧项目栏的加号导入项目。</small>
+        </template>
+        <template v-else-if="tab==='appearance'">
           <b>界面主题</b>
           <div class="theme-options">
             <button v-for="(name,id) in themes" :key="id" :data-preview="id" :aria-pressed="theme === id" @click="chooseTheme(id)">
@@ -220,7 +257,8 @@ defineExpose({ open, synced:()=>queue, allowed:()=>enabled.value?approved.value.
             <div class="bar actions"><button class="primary end" :disabled="saving">保存日志设置</button></div>
           </form>
         </template>
-        <Migration v-else-if="tab==='migration'" :projects="projects" :stars="stars" @restore="emit('restore',$event);visible=false" />
+        <Updates v-else-if="tab==='update'"/>
+        <Migration v-else-if="tab==='migration'" :projects="projects" :stars="stars" @restore="emit('restore',$event);emit('navigate',false)" />
         <template v-else-if="tab==='desktop'">
         <ShortcutEditor v-model="shortcut" />
         <div class="pref-row">
@@ -273,16 +311,18 @@ defineExpose({ open, synced:()=>queue, allowed:()=>enabled.value?approved.value.
             >
           </div>
           <small v-else>请先在工作台导入项目。</small>
+          <details class="studio-block" v-for="p in approved" :key="p.root"><summary>{{p.name}} · 工具权限</summary><div class="bar"><label v-for="(label,k) in categories" :key="k"><input type="checkbox" :checked="grants[p.root]?.[k]??(k!=='confirm')" @change="permit(p.root,k,($event.target as HTMLInputElement).checked)"/>{{label}}</label></div></details>
         </template>
         <small class="sub" v-else
           >开启后，为 AI 单独勾选项目。在 Cindy 或其他 MCP 客户端中填写本机地址和授权信息。</small
         >
         </template>
+        <details v-if="tab==='mcp'" class="studio-block" @toggle="readAudit"><summary>调用审计 · 本次会话最近 500 条</summary><button @click="readAudit">刷新</button><small v-for="(a,i) in audit" :key="i">{{a.time}} · {{a.name}} · {{a.project}} {{a.target}} · {{a.error||'成功'}}</small></details>
         <p v-if="problem" class="error">{{ problem }}</p>
         <p v-else-if="message" class="summary">{{ message }}</p>
-      </div>
+      </section>
     </div>
-  </Teleport>
+  </main>
 </template>
 <style>
 .log-settings .bar input { margin: 0; flex: 1; }
@@ -296,7 +336,9 @@ defineExpose({ open, synced:()=>queue, allowed:()=>enabled.value?approved.value.
 .project-log select { flex: 1; }
 .log-settings small { display: block; line-height: 1.7; }
 .log-settings .actions { margin-top: 14px; }
+.settings-section .new-release{color:var(--side-accent);background:var(--side-panel);margin-bottom:4px}
 .settings-section {
+  padding-bottom:8px;
   border-top: 1px solid #334457;
   padding-top: 9px;
 }
@@ -305,10 +347,22 @@ defineExpose({ open, synced:()=>queue, allowed:()=>enabled.value?approved.value.
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;
   font-size: 11px;
 }
-.preferences {
-  width: min(680px, 92vw);
-  gap: 15px;
-}
+.settings-grid{display:grid;grid-template-columns:clamp(145px,14vw,192px) minmax(0,1fr);flex:1;min-height:0}
+.preferences .settings-grid nav{display:block;padding:12px 14px;border-right:1px solid var(--line);border-bottom:0;overflow:auto}
+.settings-grid nav small{display:block;margin:14px 10px 6px;font-size:12px}
+.settings-grid nav button{width:100%;justify-content:flex-start;margin-bottom:2px}
+.preferences .hub-body{padding:26px clamp(20px,3vw,46px)}
+.preferences .hub-body>*{max-width:810px}
+.preferences .hub-body>.bar:first-child{margin-bottom:24px;min-height:38px}
+.preferences select{max-width:62%;padding:7px 10px}
+.preferences .studio-block select{min-width:0}
+.preferences .theme-options span{color:var(--ink)}
+.preferences .hub-body .actions{margin-top:12px}
+.preferences .hub-body .theme-options button{color:var(--ink)}
+.preferences .hub-body .check-option input{margin:0!important}
+.preferences .hub-body .palette-fields label{display:flex}
+.preferences input[type=color]{width:34px;margin-top:0}
+.preferences .pref-row small{max-width:420px}
 .pref-row,
 .permissions label {
   display: flex !important;

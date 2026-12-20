@@ -352,6 +352,88 @@ async fn handle(req: Request<Incoming>, ctx: Context) -> Reply {
 fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
+static AUDIT: LazyLock<Mutex<std::collections::VecDeque<Value>>> = LazyLock::new(Default::default);
+pub fn audit_rows() -> Value {
+    json!(*AUDIT.lock().unwrap())
+}
+fn audit(name: &str, a: &Value, result: &GroupReply) {
+    let mut rows = AUDIT.lock().unwrap();
+    let field = |k: &str| {
+        crate::tools::sanitize_lines(a[k].as_str().unwrap_or(""))
+            .chars()
+            .take(160)
+            .collect::<String>()
+    };
+    rows.push_front(json!({"time":chrono::Local::now().format("%m-%d %H:%M:%S").to_string(),"name":name,"project":field("project"),"target":format!("{}{} {}",field("service"),field("group"),field("action")),"error":result.as_ref().err().map(|e|crate::tools::sanitize_lines(e))}));
+    rows.truncate(500);
+}
+fn permission(projects: &[Project], name: &str, args: &Value) -> Result<bool, String> {
+    if name == "list_projects" {
+        return Ok(false);
+    }
+    let key = args["project"].as_str().unwrap_or("");
+    let p = projects
+        .iter()
+        .find(|p| p.root == key || p.name == key)
+        .ok_or("项目未授权")?;
+    let mut targets = vec![p];
+    if matches!(
+        name,
+        "control_group" | "create_group" | "edit_group" | "delete_group"
+    ) {
+        let mut members: Vec<String> =
+            serde_json::from_str(args["members"].as_str().unwrap_or("")).unwrap_or_default();
+        for group in p
+            .groups
+            .iter()
+            .chain(&p.custom)
+            .filter(|g| args["group"] == g.name)
+        {
+            members.extend(group.members.clone())
+        }
+        for m in members {
+            if let Some((owner, _)) = m.rsplit_once('|') {
+                targets.push(
+                    projects
+                        .iter()
+                        .find(|p| p.root == owner)
+                        .ok_or("成员未授权")?,
+                )
+            }
+        }
+    }
+    let category = match name {
+        "read_logs" | "analyze_logs" => "logs",
+        "list_directory" => "files",
+        "start_service" | "stop_service" | "restart_service" | "control_group" => "control",
+        "create_group" | "edit_group" | "delete_group" => "edit",
+        _ => "status",
+    };
+    if targets.iter().any(|p| p.permissions[category] == false) {
+        return Err("该项目禁止此工具操作".into());
+    }
+    Ok(matches!(category, "control" | "edit")
+        && targets.iter().any(|p| p.permissions["confirm"] == true))
+}
+fn approve(ctx: &Context, name: &str, args: &Value) -> Result<(), String> {
+    let request = REQUEST.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel();
+    REPLIES.lock().unwrap().insert(request, tx);
+    crate::desktop::show_main(&ctx.app);
+    let sent = ctx.app.emit_to(
+        "main",
+        "mcp-approval",
+        json!({"request":request,"name":name,"args":args}),
+    );
+    let result = if sent.is_ok() {
+        rx.recv_timeout(Duration::from_secs(30))
+            .unwrap_or(Err("确认超时".into()))
+    } else {
+        Err("无法联系主窗口".into())
+    };
+    REPLIES.lock().unwrap().remove(&request);
+    result.map(|_| ())
+}
 fn rpc(data: Value, ctx: &Context) -> Option<Value> {
     let id = data["id"].clone();
     let method = data["method"].as_str().unwrap_or_default();
@@ -415,13 +497,27 @@ fn rpc(data: Value, ctx: &Context) -> Option<Value> {
             {
                 return Some(error(id, -32602, "Invalid tool parameters"));
             }
-            let result = if matches!(name, "create_group" | "edit_group" | "delete_group") {
-                let granted = projects.clone();
-                drop(access);
-                change_group(ctx, &granted, name, &args)
-            } else {
-                tools::call(name, &args, projects, &ctx.manager)
-            };
+            let initial = permission(projects, name, &args);
+            let snapshot = serde_json::to_value(projects).ok();
+            drop(access);
+            let result = (|| -> GroupReply {
+                if initial? {
+                    approve(ctx, name, &args)?;
+                }
+                let guard = ctx.access.read().unwrap();
+                let approved = guard.as_ref().ok_or("授权已撤销")?;
+                if serde_json::to_value(approved).ok() != snapshot {
+                    return Err("项目或授权已变化，请重试".into());
+                }
+                if matches!(name, "create_group" | "edit_group" | "delete_group") {
+                    let granted = approved.clone();
+                    drop(guard);
+                    change_group(ctx, &granted, name, &args)
+                } else {
+                    tools::call(name, &args, approved, &ctx.manager)
+                }
+            })();
+            audit(name, &args, &result);
             match result {
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
@@ -432,4 +528,17 @@ fn rpc(data: Value, ctx: &Context) -> Option<Value> {
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+#[test]
+fn cross_project_groups_respect_all_members() {
+    let mut projects:Vec<Project>=serde_json::from_value(serde_json::json!([
+        {"root":"a","name":"a","jdk":"","services":[],"groups":[{"name":"both","members":["api","b|web"]}]},
+        {"root":"b","name":"b","jdk":"","services":[],"groups":[],"permissions":{"control":false}}
+    ])).unwrap();
+    let args = serde_json::json!({"group":"both","project":"a"});
+    assert!(permission(&projects, "control_group", &args).is_err());
+    projects[1].permissions = serde_json::json!({"confirm":true});
+    assert!(permission(&projects, "control_group", &args).unwrap());
+    assert!(!permission(&projects, "read_logs", &args).unwrap());
 }

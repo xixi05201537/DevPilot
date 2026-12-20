@@ -263,12 +263,6 @@ main header b {
   background: #dfa023;
   border-color: #dfa023;
 }
-.add {
-  margin: 12px 0;
-  border: 1px solid var(--side-edge);
-  justify-content: center;
-  height: 42px;
-}
 main {
   flex: 1;
   min-width: 0;
@@ -952,3 +946,13 @@ form p {
 .app .console .search {min-width:60px;max-width:170px;}
 .app .console .bar button {padding-inline:6px;}
 @media(max-height:765px){.app .hero {height:72px}.app .meta {padding:10px 0}.app .metrics {height:75px}.app .console .bar span{display:none}.app aside header{height:58px}.app aside .caption{margin-top:7px}}
+
+aside .caption .open-plans{width:auto;padding:0 4px;font-size:12px}
+.group-plan {margin-top:12px;font-size:13px}.group-plan summary{cursor:pointer;color:var(--accent-text)}.group-plan>.bar{margin-top:10px;flex-wrap:wrap}.group-plan .bar button{border:1px solid var(--line)}
+.startup-note,.scan-diff{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;flex:none;line-height:22px}
+.studio-block{padding:12px 14px;background:var(--soft);border-radius:10px;overflow-wrap:anywhere}
+.studio-block>summary{font-weight:600;cursor:pointer;color:var(--accent-text)}.studio-block>.bar{margin-top:9px;flex-wrap:wrap}.studio-block button:not(.primary){background:var(--surface);border:1px solid var(--line)}.studio-block .bar input:not([type=checkbox]){width:auto;flex:1;margin:0}.studio-block p{line-height:1.5}.studio-block input[type=checkbox]{width:15px;margin:0}.studio-block label{display:flex;align-items:center;gap:5px}.studio-block small{display:block;margin-top:6px;line-height:1.6}
+.console .ai-trigger{gap:5px;color:#87f2d2;background:#20443f;padding:0 10px;min-height:30px}
+@media(max-width:1150px){.console:not(.merged)>.bar>span{display:none}.console:not(.merged)>.bar>button{padding-inline:6px}}
+.service-jvm{flex:1;min-height:0;overflow:auto;padding:16px 20px;border:1px solid var(--line);border-radius:12px}
+.service-jvm .jvm-bar{margin:8px 0 14px}.service-jvm button,.quick-tools .jvm-tab[aria-pressed=true]{color:var(--accent-text);background:var(--tint)}

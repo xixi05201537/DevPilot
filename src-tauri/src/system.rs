@@ -150,7 +150,7 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
             )
         }
         "jvm" if pid > 4 => jvm(root, pid),
-        "save" | "load" => {
+        "save" | "load" | "peek" => {
             let target = path(root)?.join(if a["portable"] == true {
                 "DevPilot-sync.json"
             } else {
@@ -159,7 +159,10 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
             if target.is_symlink() {
                 return Err("配置路径不能是链接".into());
             }
-            if op == "load" {
+            if op == "peek" && !target.exists() {
+                return Ok(Value::Null);
+            }
+            if op != "save" {
                 let buf = fs::read(&target).map_err(|e| e.to_string())?;
                 return serde_json::from_slice(&buf).map_err(|e| e.to_string());
             }

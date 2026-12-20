@@ -47,6 +47,8 @@ pub struct Group {
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Project {
+    #[serde(default)]
+    pub permissions: Value,
     pub root: String,
     pub name: String,
     pub jdk: String,
@@ -583,6 +585,7 @@ pub fn scan(path: String) -> Result<Project, String> {
         )
     });
     Ok(Project {
+        permissions: Value::Null,
         root: root.to_string_lossy().into_owned(),
         name,
         jdk,

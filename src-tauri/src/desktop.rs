@@ -117,7 +117,7 @@ fn toggle(app: &AppHandle) {
         let _ = w.emit("mini-open", ());
     }
 }
-fn quit(app: &AppHandle) {
+pub(crate) fn quit(app: &AppHandle) {
     QUITTING.store(true, Ordering::SeqCst);
     app.exit(0)
 }

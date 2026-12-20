@@ -1,22 +1,16 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
-import JvmMetrics from './JvmMetrics.vue'
-import Diagnostics from './Diagnostics.vue'
-import {invoke} from '@tauri-apps/api/core'
-import {defaults,policy,utility,type BasicProject,type BasicService,type Stats} from './runtime'
+import {utility,type BasicProject,type Stats} from './runtime'
 import {labels} from './status'
-const props=defineProps<{project?:BasicProject;service?:BasicService;states:Record<string,Stats>;projects:BasicProject[];hasLogs:boolean;tab:string;stars:string[];recent:string[];trend:number[][];report:string}>()
-const emit=defineEmits<{close:[];tabChange:[id:string];select:[id:string];save:[];open:[id:string];star:[id:string];analyze:[]}>()
-const tabs={overview:'资源总览',favorites:'收藏与最近',runtime:'运行环境',policy:'服务策略',ports:'端口中心',jvm:'JVM 监控',ai:'故障诊断'}
+const props=defineProps<{states:Record<string,Stats>;projects:BasicProject[];tab:string;stars:string[];recent:string[];trend:number[][]}>()
+const emit=defineEmits<{close:[];tabChange:[id:string];open:[id:string];star:[id:string]}>()
+const tabs={overview:'资源总览',favorites:'收藏与最近',ports:'端口中心'}
 const tab=ref(props.tab),busy=ref(false),error=ref(''),message=ref(''),query=ref('')
 const entries=computed(()=>props.projects.flatMap(p=>p.services.map(s=>{const id=p.root+'|'+s.dir;return {id,p,s,state:props.states[id]}})))
-const selected=computed(()=>entries.value.find(e=>e.p===props.project&&e.s===props.service))
-const java=computed(()=>!props.service?.manual && props.service?.dir!=='@web')
 const live=computed(()=>entries.value.filter(e=>e.state?.pid))
 const sum=(key:'cpu'|'memory')=>live.value.reduce((n,e)=>n+(e.state[key]||0),0)
-const clone=<T,>(o:T):T=>JSON.parse(JSON.stringify(o))
-const settings=ref(clone(props.project?.profileConfig||defaults())),jdk=ref(props.project?.jdk||''),rule=ref(clone(props.service?.policy||policy(props.service?.port)))
 const rows=ref<any[]>([]),confirm=ref<any>()
+function owner(r:any){const managed=entries.value.find(e=>e.state?.pid===r.pid);if(managed)return '托管 · '+managed.p.name+' / '+managed.s.name;const port=Number(r.address.split(':').at(-1));const names=entries.value.filter(e=>e.s.port===port).map(e=>e.s.name);return names.length?'外部进程或子进程 · 配置占用风险 '+names.join('、'):'外部进程'}
 const items=computed(()=>rows.value.filter(row=>JSON.stringify(row).toLowerCase().includes(query.value.toLowerCase())))
 const favoriteLists=computed(()=>[props.stars,props.recent].map(ids=>ids.flatMap(id=>entries.value.filter(e=>e.id===id))))
 async function perform(fn:()=>Promise<void>){if(busy.value)return;busy.value=true;error.value=message.value='';try{await fn()}catch(e){error.value=String(e)}finally{busy.value=false}}
@@ -28,15 +22,6 @@ async function refresh(){
  })
 }
 watch(tab,()=>{rows.value=[];confirm.value=undefined;error.value=message.value=query.value='';refresh()},{immediate:true})
-async function choose(key:string){await perform(async()=>{const dir=await invoke<string|null>('choose_folder');if(!dir)return;if(key==='jdk')jdk.value=dir;else settings.value[key as 'node'|'maven']=dir})}
-function save(){
- error.value=''
- if(tab.value==='runtime' && props.project){
-  for(const text of Object.values(settings.value.env))if(text.split(/\r?\n/).some(l=>l.trim()&&!/^[a-zA-Z_][a-zA-Z_0-9]*=/.test(l))){error.value='每行填写一个 NAME=value';return}
-  props.project.profileConfig=clone(settings.value);props.project.jdk=jdk.value.trim()
- }else if(tab.value==='policy' && props.service){props.service.policy=clone(rule.value)}
- emit('save');message.value='已保存，下次启动生效。'
-}
 async function execute(){
  const c=confirm.value;confirm.value=undefined
  await perform(async()=>{await utility(c.type,c.args)})
@@ -46,14 +31,11 @@ const points=(index:number)=>{const values=props.trend.map(t=>t[index]);const ma
 </script>
 <template>
 <main class="hub" @keydown.esc="confirm=undefined">
-  <header><Icon n="Activity"/><b>开发工具</b>
-   <select v-if="entries.length" class="end" aria-label="工具目标服务" :value="selected?.id" @change="emit('select',($event.target as HTMLSelectElement).value)">
-    <optgroup v-for="p in projects" :key="p.root" :label="p.name"><option v-for="s in p.services" :key="s.dir" :value="p.root+'|'+s.dir">{{p.name}} / {{s.name}}</option></optgroup>
-   </select>
-   <button title="返回工作台" @click="emit('close')"><Icon n="ArrowLeft"/>工作台</button>
+  <header><Icon n="Activity"/><b>资源中心</b>
+   <button class="end" title="返回工作台" @click="emit('close')"><Icon n="ArrowLeft"/>工作台</button>
   </header>
   <div class="hub-grid">
-   <nav><button v-for="(name,id) in tabs" :key="id" :aria-pressed="tab===id" :disabled="busy" @click="tab=id;$emit('tabChange',id)">{{name}}</button></nav>
+   <nav><button v-for="(name,id) in tabs" :key="id" :aria-pressed="tab===id" @click="tab=id;$emit('tabChange',id)">{{name}}</button></nav>
    <section class="hub-body">
     <div class="bar"><h3>{{tabs[tab as keyof typeof tabs]}}</h3><button class="end" v-if="tab==='ports'" @click="refresh" :disabled="busy"><Icon n="RefreshCw"/>{{busy?'读取中':'刷新'}}</button></div>
     <p class="error" v-if="error">{{error}}</p><small v-if="message" class="summary">{{message}}</small>
@@ -70,32 +52,11 @@ const points=(index:number)=>{const values=props.trend.map(t=>t[index]);const ma
       <div class="hub-line bar" v-for="e in list" :key="e.id"><button :title="stars.includes(e.id)?'取消收藏':'收藏置顶'" @click="emit('star',e.id)">{{stars.includes(e.id)?'★':'☆'}}</button><button @click="emit('open',e.id)">{{e.p.name}} / {{e.s.name}}</button><small class="end">{{labels[e.state?.phase||'stopped']}}</small></div>
      </div>
     </template>
-    <form v-else-if="tab==='runtime' && project" @submit.prevent="save">
-      <div class="bar"><b>当前环境</b><select class="end" v-model="settings.mode" aria-label="项目环境"><option value="">继承服务配置</option><option v-for="key in ['local','dev','test']" :key="key">{{key}}</option></select></div>
-      <label v-if="settings.mode">环境变量 · 每行 NAME=value<textarea v-model="settings.env[settings.mode]" rows="3" placeholder="APP_MODE=local"/></label>
-      <small>同时覆盖 Java 的 Spring Profile。变量以明文保存在本机，请勿填写密钥。</small>
-      <div v-for="key in (['jdk','node','maven'] as const)" class="bar tool-home" :key="key"><b>{{key==='jdk'?'JDK':key==='node'?'Node.js':'Maven'}}</b><input v-if="key==='jdk'" v-model="jdk" placeholder="安装根目录，留空自动查找"/><input v-else v-model="settings[key]" placeholder="安装根目录，留空自动查找"/><button type="button" @click="choose(key)"><Icon n="Folder"/>选择</button></div>
-      <label class="check-option"><input type="checkbox" v-model="settings.smart"/>智能编译 Java 项目</label>
-      <button class="end primary">保存项目环境</button>
-    </form>
-    <form v-else-if="tab==='policy' && service" @submit.prevent="save">
-      <div class="bar"><b>健康检查</b><select class="end" v-model="rule.health"><option value="">关闭 · 依据日志判断</option><option value="tcp">TCP</option><option value="http">HTTP</option><option value="actuator">Spring Actuator</option></select></div>
-      <div v-if="rule.health" class="bar"><label>本机端口<input type="number" min="1" max="65535" required v-model.number="rule.port"/></label><label v-if="rule.health==='http'">请求路径<input required pattern="/.*" v-model="rule.path"/></label></div>
-      <small>启用后每 5 秒检查一次本机端口，检查通过后才会放行组合依赖。</small>
-      <div class="bar"><label>异常重启次数 · 0 关闭<input type="number" min="0" max="10" required v-model.number="rule.retries"/></label><label>重启间隔（秒）<input type="number" min="1" max="300" required v-model.number="rule.delay"/></label></div>
-      <label class="check-option"><input type="checkbox" v-model="rule.notify"/>服务异常退出时发送桌面通知</label>
-      <label v-if="java">Java 调试端口 · 0 关闭<input required type="number" min="0" max="65535" v-model.number="rule.debug"/></label>
-      <small v-if="java">仅监听 127.0.0.1。启动后可在 VS Code 中使用 Java Attach 连接。</small>
-      <button class="end primary">保存服务策略</button>
-    </form>
     <template v-else-if="tab==='ports'">
       <input v-model="query" placeholder="筛选本机监听端口、PID 或进程名"/>
       <small v-if="!items.length&&!busy&&!error">暂无匹配项</small>
-      <template v-if="tab==='ports'"><div v-for="r in items" :key="r.address+'|'+r.pid" class="bar hub-line"><div><b>{{r.address}}</b><small>{{r.name}} · PID {{r.pid}}</small></div><button class="end" :disabled="r.pid<=4" @click="confirm={type:'terminate',args:r,title:'结束 '+r.name+'（PID '+r.pid+'）？',detail:r.address+' · 可能丢失未保存的数据。'}">结束进程</button></div></template>
+      <template v-if="tab==='ports'"><div v-for="r in items" :key="r.address+'|'+r.pid" class="bar hub-line"><div><b>{{r.address}}</b><small>{{r.name}} · PID {{r.pid}} · {{owner(r)}}</small></div><button class="end" :disabled="r.pid<=4" @click="confirm={type:'terminate',args:r,title:'结束 '+r.name+'（PID '+r.pid+'）？',detail:r.address+' · 可能丢失未保存的数据。'}">结束进程</button></div></template>
     </template>
-    <JvmMetrics v-else-if="tab==='jvm'" :pid="java && selected?.state?.phase!=='building' ? selected?.state?.pid : null" :jdk="project?.jdk"/>
-    <Diagnostics v-else-if="tab==='ai'" :hint="selected?.state?.hint" :report="report" :has-logs="hasLogs" @analyze="emit('analyze')"/>
-    <small v-else>请先在工作台选择服务。</small>
    </section>
   </div>
 </main>

@@ -1,7 +1,7 @@
-use reqwest::{blocking::Client, redirect::Policy, Url};
+use reqwest::{redirect::Policy, Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{io::Read, time::Duration};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,7 +59,13 @@ impl Config {
         url.set_path(&path);
         Ok(url)
     }
+    #[cfg(test)]
     fn call(&self, logs: Option<&str>) -> Result<String, String> {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(self.call_async(logs))
+    }
+    async fn call_async(&self, logs: Option<&str>) -> Result<String, String> {
         let url = self.endpoint()?;
         let prompt = match logs {
             None => "请只回复 OK".to_owned(),
@@ -84,7 +90,7 @@ impl Config {
    Protocol::Chat=>post.bearer_auth(&self.key).json(&json!({"model":self.model,"messages":messages})),
    Protocol::Responses=>post.bearer_auth(&self.key).json(&json!({"model":self.model,"input":prompt,"store":false})),
   };
-        let response = req.send().map_err(|e| {
+        let mut response = req.send().await.map_err(|e| {
             if e.is_timeout() {
                 "模型请求超时"
             } else {
@@ -103,7 +109,14 @@ impl Config {
             };
             return Err(format!("HTTP {} · {hint}", status.as_u16()));
         }
-        let data: Value = serde_json::from_reader(response.take(2 * 1024 * 1024))
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "模型响应中断")? {
+            if bytes.len() + chunk.len() > 2097152 {
+                return Err("响应超过 2 MB".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let data: Value = serde_json::from_slice(&bytes)
             .map_err(|_| "响应并非有效 JSON 或超过 2 MB，请核对协议")?;
         extract(self.protocol, &data).map(|s| s.replace(&self.key, "[已隐藏]"))
     }
@@ -147,11 +160,17 @@ fn extract(protocol: Protocol, data: &Value) -> Result<String, String> {
     Ok(text.trim().to_owned())
 }
 
-fn account() -> Result<keyring::Entry, String> {
+fn account(scope: &str) -> Result<keyring::Entry, String> {
     #[cfg(feature = "smoke")]
     let account = format!("smoke-{}", std::process::id());
     #[cfg(not(feature = "smoke"))]
     let account = "diagnostics";
+    use sha2::{Digest, Sha256};
+    let account = if scope.is_empty() {
+        account.to_string()
+    } else {
+        format!("{account}-{:x}", Sha256::digest(scope.as_bytes()))
+    };
     keyring::Entry::new("dev.local.devpilot", &account).map_err(|_| "系统凭据库不可用".into())
 }
 fn load(entry: &keyring::Entry) -> Result<Option<Config>, String> {
@@ -163,8 +182,8 @@ fn load(entry: &keyring::Entry) -> Result<Option<Config>, String> {
         Err(_) => Err("无法读取系统凭据库".into()),
     }
 }
-fn run(op: &str, args: Value) -> Result<Value, String> {
-    let entry = account()?;
+async fn run(op: &str, args: Value) -> Result<Value, String> {
+    let entry = account(args["scope"].as_str().unwrap_or_default())?;
     match op {
         "get" => Ok(load(&entry)?.map_or(Value::Null, |c| c.public())),
         "clear" => match entry.delete_credential() {
@@ -191,7 +210,7 @@ fn run(op: &str, args: Value) -> Result<Value, String> {
                 return Err("API Key 包含无效字符".into());
             }
             if op == "test" {
-                config.call(None)?;
+                config.call_async(None).await?;
                 return Ok(Value::Null);
             }
             let raw = serde_json::to_string(&config).map_err(|_| "无法生成诊断配置")?;
@@ -205,7 +224,8 @@ fn run(op: &str, args: Value) -> Result<Value, String> {
             if args["automatic"] == true && !cfg.automatic {
                 return Err("未开启自动分析".into());
             }
-            cfg.call(Some(args["text"].as_str().unwrap_or("")))
+            cfg.call_async(Some(args["text"].as_str().unwrap_or("")))
+                .await
                 .map(Value::String)
         }
         _ => Err("未知诊断操作".into()),
@@ -220,14 +240,39 @@ pub async fn diagnostics(
     if window.label() != "main" {
         return Err("仅主窗口可操作".into());
     }
-    tauri::async_runtime::spawn_blocking(move || run(&op, args))
-        .await
-        .map_err(|_| "诊断请求失败")?
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+    static JOBS: LazyLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+        LazyLock::new(Default::default);
+    let id = args["id"].as_str().unwrap_or_default().to_owned();
+    if op == "cancel" {
+        if let Some(job) = JOBS.lock().unwrap().remove(&id) {
+            job.abort()
+        }
+        return Ok(Value::Null);
+    }
+    if op != "analyze" {
+        return run(&op, args).await;
+    }
+    let job = tokio::spawn(async move { run(&op, args).await });
+    if let Some(old) = JOBS.lock().unwrap().insert(id.clone(), job.abort_handle()) {
+        old.abort()
+    }
+    let handle = job.id();
+    let result = job.await;
+    let mut jobs = JOBS.lock().unwrap();
+    if jobs.get(&id).is_some_and(|v| v.id() == handle) {
+        jobs.remove(&id);
+    }
+    result.map_err(|_| "分析已取消")?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,

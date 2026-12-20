@@ -502,3 +502,108 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 }
+
+#[tauri::command]
+pub async fn history(
+    state: State<'_, crate::Shared>,
+    ids: Vec<(String, String, String)>,
+    day: String,
+    keyword: String,
+    context: usize,
+) -> Result<Vec<(String, crate::manager::Line)>, String> {
+    let cfg = state
+        .lock()
+        .unwrap()
+        .archive
+        .as_ref()
+        .ok_or("日志不可用")?
+        .settings
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        let date = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d")
+            .map_err(|_| "请选择日期")?
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut results = Vec::new();
+        let mut seq = 0;
+        let ctx = context.min(10);
+        let q = keyword.to_lowercase();
+        for (root, dir, name) in ids {
+            let id = format!("{root}|{dir}");
+            let target = Target::new(&root, &dir, &name);
+            let path = cfg
+                .projects
+                .get(&root)
+                .unwrap_or(&cfg.directory)
+                .join(target.subdir)
+                .join(&date);
+            if path.ancestors().take(3).any(|p| p.is_symlink()) || !path.is_dir() {
+                continue;
+            }
+            let mut files = fs::read_dir(path)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .filter(expired_volume)
+                .collect::<Vec<_>>();
+            files.sort_by_key(|e| {
+                e.path()
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .parse::<usize>()
+                    .unwrap_or(0)
+            });
+            let mut recent = std::collections::VecDeque::new();
+            let mut after = 0;
+            for f in files {
+                for line in
+                    BufReader::new(fs::File::open(f.path()).map_err(|e| e.to_string())?).lines()
+                {
+                    let row = line.map_err(|e| e.to_string())?;
+                    let Some((time, data)) = row.split_once(" [") else {
+                        continue;
+                    };
+                    let Some((kind, text)) = data.split_once("] ") else {
+                        continue;
+                    };
+                    seq += 1;
+                    let item = (
+                        id.clone(),
+                        crate::manager::Line {
+                            seq,
+                            time: time.into(),
+                            kind: kind.to_lowercase(),
+                            text: text.chars().take(8192).collect(),
+                        },
+                    );
+                    if q.is_empty() || row.to_lowercase().contains(&q) {
+                        results.extend(recent.drain(..));
+                        results.push(item);
+                        after = ctx;
+                    } else if after > 0 {
+                        results.push(item);
+                        after -= 1
+                    } else if ctx > 0 {
+                        recent.push_back(item);
+                        if recent.len() > ctx {
+                            recent.pop_front();
+                        }
+                    }
+                    if results.len() > 2400 {
+                        results.sort_by_key(|(_, l)| (l.time.clone(), l.seq));
+                        results.drain(..1200);
+                    }
+                }
+            }
+        }
+        results.sort_by_key(|(_, l)| (l.time.clone(), l.seq));
+        results.drain(..results.len().saturating_sub(1200));
+        for (i, (_, line)) in results.iter_mut().enumerate() {
+            line.seq = i as u64 + 1;
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

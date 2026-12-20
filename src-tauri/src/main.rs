@@ -12,9 +12,11 @@ mod runtime;
 mod scan;
 #[cfg(feature = "smoke")]
 mod smoke;
+mod studio;
 mod system;
 mod terminal;
 mod tools;
+mod update;
 use manager::{Line, Manager, Spec, Status};
 use std::{
     collections::HashMap,
@@ -76,6 +78,18 @@ async fn snapshot(
 ) -> Result<(HashMap<String, Status>, Vec<Line>), String> {
     Ok(state.lock().unwrap().snapshot(id, after))
 }
+#[tauri::command]
+fn resize_main(window: tauri::WebviewWindow, width: u32, height: u32) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可调整".into());
+    }
+    window
+        .set_size(tauri::LogicalSize::new(
+            width.clamp(980, 7680),
+            height.clamp(680, 4320),
+        ))
+        .map_err(|e| e.to_string())
+}
 fn main() {
     let shared = Shared::default();
     let worker = Arc::downgrade(&shared);
@@ -98,6 +112,10 @@ fn main() {
         working_directory,
         inspect,
         system::utility,
+        studio::studio,
+        update::install_update,
+        resize_main,
+        archive::history,
         ai::diagnostics,
         system::log_window,
         control,
@@ -121,6 +139,10 @@ fn main() {
         working_directory,
         inspect,
         system::utility,
+        studio::studio,
+        update::install_update,
+        resize_main,
+        archive::history,
         ai::diagnostics,
         system::log_window,
         control,
