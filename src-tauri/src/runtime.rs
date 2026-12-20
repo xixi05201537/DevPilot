@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Write},
+    io::Read,
     net::TcpStream,
     path::Path,
     process::Command,
@@ -103,33 +103,36 @@ impl Runtime {
 }
 fn check(mode: &str, port: u16, path: &str) -> std::io::Result<bool> {
     let limit = Duration::from_millis(1500);
-    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), limit)?;
     if mode == "tcp" {
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), limit)?;
         return Ok(true);
     }
-    let path = if mode == "actuator" {
-        "/actuator/health"
-    } else if path.is_empty() {
-        "/"
-    } else {
-        path
+    let path = match mode {
+        "actuator" => "/actuator/health",
+        "http" if path.is_empty() => "/",
+        "http" if path.starts_with('/') && !path.chars().any(char::is_whitespace) => path,
+        _ => return Ok(false),
     };
-    if !path.starts_with('/') || path.chars().any(char::is_whitespace) {
+    // Only the requested local endpoint can confirm readiness, never a proxy or a login redirect.
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(limit)
+        .build()
+        .and_then(|client| client.get(format!("http://127.0.0.1:{port}{path}")).send())
+        .map_err(std::io::Error::other)?;
+    if !response.status().is_success() {
         return Ok(false);
     }
-    s.set_read_timeout(Some(limit))?;
-    s.set_write_timeout(Some(limit))?;
-    write!(
-        s,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut body = String::new();
-    s.take(65536).read_to_string(&mut body)?;
-    let ok = body
-        .split_whitespace()
-        .nth(1)
-        .is_some_and(|code| code.starts_with('2'));
-    Ok(ok && (mode != "actuator" || body.replace(' ', "").contains(r#""status":"UP""#)))
+    if mode == "http" {
+        return Ok(true);
+    }
+    let mut body = Vec::new();
+    response.take(65537).read_to_end(&mut body)?;
+    Ok(body.len() <= 65536 && actuator_up(&body))
+}
+fn actuator_up(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| v["status"] == "UP")
 }
 fn newer(dir: &Path, time: SystemTime) -> bool {
     let Ok(meta) = dir.symlink_metadata() else {
@@ -146,8 +149,19 @@ fn newer(dir: &Path, time: SystemTime) -> bool {
             .is_ok_and(|mut files| files.any(|f| f.is_ok_and(|e| newer(&e.path(), time))))
 }
 fn stamp(spec: &Spec) -> (std::path::PathBuf, String) {
+    fingerprint(spec, true, false)
+}
+// Build guards read content. Idle monitoring only stats files, outside the manager mutex.
+pub fn source_id(spec: &Spec, metadata_only: bool) -> String {
+    fingerprint(spec, false, metadata_only).1
+}
+fn fingerprint(
+    spec: &Spec,
+    include_output: bool,
+    metadata_only: bool,
+) -> (std::path::PathBuf, String) {
     use sha2::{Digest, Sha256};
-    fn visit(p: &Path, hash: &mut Sha256, depth: u8, source: bool) {
+    fn visit(p: &Path, hash: &mut Sha256, depth: u8, source: bool, metadata_only: bool) {
         if depth > 16 || p.is_symlink() {
             return;
         }
@@ -174,7 +188,19 @@ fn stamp(spec: &Spec) -> (std::path::PathBuf, String) {
                 )
             {
                 hash.update(p.to_string_lossy().as_bytes());
-                if let Ok(mut file) = fs::File::open(p) {
+                if metadata_only {
+                    if let Ok(meta) = p.metadata() {
+                        hash.update(meta.len().to_le_bytes());
+                        if let Ok(t) = meta.modified() {
+                            hash.update(
+                                t.duration_since(SystemTime::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_nanos()
+                                    .to_le_bytes(),
+                            );
+                        }
+                    }
+                } else if let Ok(mut file) = fs::File::open(p) {
                     let _ = std::io::copy(&mut file, hash);
                 }
             }
@@ -202,16 +228,27 @@ fn stamp(spec: &Spec) -> (std::path::PathBuf, String) {
             {
                 continue;
             }
-            visit(&f, hash, depth + 1, source || f.ends_with("src/main"));
+            visit(
+                &f,
+                hash,
+                depth + 1,
+                source || f.ends_with("src/main"),
+                metadata_only,
+            );
         }
     }
     let root = Path::new(&spec.root);
     let mut h = Sha256::new();
     h.update(&spec.jdk);
     h.update(&spec.rt().maven);
-    visit(&root.join(".git/HEAD"), &mut h, 0, false);
+    visit(&root.join(".git/HEAD"), &mut h, 0, false, metadata_only);
     // Follow declared local Gradle/Maven edges and common module conventions.
-    let module = root.join(&spec.service.dir);
+    let module = root.join(
+        spec.service
+            .module_dir
+            .as_deref()
+            .unwrap_or(&spec.service.dir),
+    );
     let artifact = if spec.service.kind == "Maven" {
         Some(
             module
@@ -221,7 +258,7 @@ fn stamp(spec: &Spec) -> (std::path::PathBuf, String) {
     } else {
         crate::scan::artifact(&module, &spec.service.kind)
     };
-    if let Some(path) = artifact {
+    if let Some(path) = artifact.filter(|_| include_output) {
         h.update(path.to_string_lossy().as_bytes());
         if let Ok(meta) = path.metadata() {
             h.update(meta.len().to_le_bytes());
@@ -276,7 +313,7 @@ fn stamp(spec: &Spec) -> (std::path::PathBuf, String) {
         "pnpm-lock.yaml",
         "yarn.lock",
     ] {
-        visit(&root.join(path), &mut h, 0, false)
+        visit(&root.join(path), &mut h, 0, false, metadata_only)
     }
     while let Some(dir) = pending.pop() {
         if !seen.insert(dir.clone()) {
@@ -291,10 +328,10 @@ fn stamp(spec: &Spec) -> (std::path::PathBuf, String) {
             "gradle.properties",
         ] {
             let path = dir.join(file);
-            visit(&path, &mut h, 0, false);
+            visit(&path, &mut h, 0, false, metadata_only);
             declarations.push_str(&fs::read_to_string(path).unwrap_or_default());
         }
-        visit(&dir.join("src/main"), &mut h, 0, true);
+        visit(&dir.join("src/main"), &mut h, 0, true, metadata_only);
         for other in &candidates {
             let name = other.file_name().unwrap_or_default().to_string_lossy();
             if !seen.contains(other)
@@ -308,7 +345,12 @@ fn stamp(spec: &Spec) -> (std::path::PathBuf, String) {
         }
     }
     let path = root
-        .join(&spec.service.dir)
+        .join(
+            spec.service
+                .module_dir
+                .as_deref()
+                .unwrap_or(&spec.service.dir),
+        )
         .join(if spec.service.kind == "Maven" {
             "target"
         } else {
@@ -323,11 +365,11 @@ pub fn save_stamp(spec: &Spec) {
 }
 pub fn should_build(spec: &Spec) -> bool {
     let s = &spec.service;
-    if s.manual.is_some() || s.dir == "@web" {
+    if s.manual.is_some() || s.dir == "@web" || spec.rt().smart == Some(false) {
         return false;
     }
     let root = Path::new(&spec.root);
-    let dir = root.join(&s.dir);
+    let dir = root.join(s.module_dir.as_deref().unwrap_or(&s.dir));
     let artifact = if s.kind == "Maven" {
         if crate::maven::classpath(&dir, &s.class).is_none() {
             return true;
@@ -337,11 +379,8 @@ pub fn should_build(spec: &Spec) -> bool {
     } else if let Some(jar) = crate::scan::artifact(&dir, &s.kind) {
         jar
     } else {
-        return spec.rt().smart != Some(false);
+        return true;
     };
-    if spec.rt().smart == Some(false) {
-        return false;
-    }
     let Ok(time) = artifact.metadata().and_then(|m| m.modified()) else {
         return true;
     };
@@ -494,7 +533,22 @@ mod tests {
         }
     }
     #[test]
+    fn actuator_uses_root_status_only() {
+        assert!(!actuator_up(
+            br#"{"status":"DOWN","components":{"db":{"status":"UP"}}}"#
+        ));
+        assert!(!actuator_up(br#"{"status":"UP""#));
+        assert!(actuator_up(b"{\n  \"status\" : \"UP\"\n}"));
+    }
+    #[test]
+    fn disabled_smart_build_applies_even_when_maven_output_is_missing() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({"root":"missing", "jdk":"", "args":[],
+            "service":{"dir":"api","name":"api","kind":"Maven","class":"Api","module":"Java","profile":"","runtime":{"smart":false}}})).unwrap();
+        assert!(!should_build(&spec));
+    }
+    #[test]
     fn probe_modes() {
+        use std::io::Write;
         for mode in ["tcp", "http", "actuator"] {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = l.local_addr().unwrap().port();

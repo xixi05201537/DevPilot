@@ -18,6 +18,6 @@ onMounted(()=>input.value?.focus())
 <b>项目模板</b><slot/><small>在工作台保存项目模板，再选择其他项目套用。手动命令需要核对后单独授权。</small>
 <div class="bar" v-for="(t,i) in templates" :key="t.name">{{t.name}} · {{t.commands.length}} 个命令<button class="end" @click="emit('template',t)">应用到当前项目</button><button @click="templates.splice(i,1)">移除</button></div>
 </template>
-<template v-else><input ref="input" placeholder="输入操作、服务名或端口，如 启动 gateway" v-model="q" @input="idx=0" @keydown.down.prevent="move(1)" @keydown.up.prevent="move(-1)" @keydown.enter="go(commands[idx])"/>
+<template v-else><input ref="input" placeholder="输入操作、服务名或端口，如 启动 gateway" v-model="q" @input="idx=0" @keydown.down.prevent="move(1)" @keydown.up.prevent="move(-1)" @keydown.enter="!$event.isComposing && !$event.repeat && $event.keyCode!==229 && go(commands[idx])"/>
 <div class="cmd-list"><button v-for="(i,n) in commands" :key="i.id+i.op" :id="'cmd'+n" :class="{picked:n===idx}" @click="go(i)"><b>{{i.op}}</b>{{i.title}}<small class="end">{{labels[states[i.id]?.phase||'stopped']}}</small></button></div></template></div></div></template>
 <style scoped>.launcher{width:min(740px,90vw);gap:16px}.launcher section{border:1px solid var(--line);padding:14px;border-radius:10px}.launcher small{display:block;margin-top:6px;line-height:1.6}.cmd-list{overflow:auto;max-height:55vh}.cmd-list button{width:100%;padding:12px}.picked{background:var(--tint);color:var(--accent-text)}</style>

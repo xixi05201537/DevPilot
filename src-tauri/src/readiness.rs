@@ -5,8 +5,28 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, PartialEq)]
 enum Signal {
     Waiting,
+    Port(u16),
     Ready,
     Failed,
+}
+
+// Only consider announcements from a local server, never an arbitrary URL,
+// client connection, database address, debug agent or a bind failure.
+fn announced_port(line: &str) -> Option<u16> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?ix)(?:\b(?:starting|started|listening|serving|running)\s+(?:for\s+\w+\s+)?(?:https?\s+)?(?:on|at)\b\s*:?\s*|\b(?:listen|listening)\s*:\s*|\bdevelopment\s+server\s*\(|(?:正在监听|监听地址|服务启动于|监听端口)\s*[:：]?\s*)(?:\[?https?://)?(?:port\s*[:=]?\s*|(?:localhost|0\.0\.0\.0|127\.0\.0\.1|\[::1?\]|\*)?\s*:\s*)?([0-9]{1,5})(?:[\s/),;\]]|\.$|$)"
+    ).unwrap()
+    });
+    static EXCLUDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:error|fatal|failed|failure|cannot|unable|refused|panic|debugger|debug|metrics|profiler|inspector|management|database|redis|mysql|postgres|grpc-health|pprof|jdwp)\b|address already in use|失败|错误|异常"
+    ).unwrap()
+    });
+    let port = ENDPOINT.captures(line)?[1].parse::<u16>().ok()?;
+    (port != 0 && !EXCLUDE.is_match(line)).then_some(port)
 }
 
 pub struct Readiness {
@@ -32,10 +52,19 @@ impl Readiness {
         }
     }
 
+    pub fn candidate(&self) -> Option<u16> {
+        match *self.signal.lock().unwrap() {
+            Signal::Port(port) => Some(port),
+            _ => None,
+        }
+    }
+
     pub fn phase(&self, seconds: u64) -> &'static str {
         match *self.signal.lock().unwrap() {
             Signal::Ready => "running",
             Signal::Failed => "failed",
+            Signal::Port(_) if seconds >= 180 => "unconfirmed",
+            Signal::Port(_) => "starting",
             Signal::Waiting if self.custom_marker.as_deref() == Some("") && seconds >= 2 => {
                 "active"
             }
@@ -69,6 +98,16 @@ impl Readiness {
             || line.starts_with("webpack compiled with ") && line.contains(" error")
         {
             Signal::Failed
+        } else if let Some(port) = self
+            .custom_marker
+            .as_ref()
+            .and_then(|_| announced_port(line))
+        {
+            let mut current = self.signal.lock().unwrap();
+            if matches!(*current, Signal::Waiting | Signal::Port(_)) {
+                *current = Signal::Port(port);
+            }
+            return;
         } else if line.starts_with("App running at:")
             || line.contains("Uvicorn running on http")
             || line.contains("Starting development server at http")
@@ -102,6 +141,48 @@ impl Readiness {
 mod tests {
     use super::*;
 
+    #[test]
+    fn announcement_is_only_a_candidate() {
+        for msg in [
+            "2026/12/20 14:57:02 Misaki Shop starting on :8080",
+            "Listening on 0.0.0.0:8080",
+            "Listening on http://[::1]:8080/",
+            "Uvicorn running on http://127.0.0.1:8080",
+            "Server running at http://localhost:8080",
+            "Server listening on port 8080",
+            "[Gin] Listening and serving HTTP on :8080",
+            "Development Server (http://localhost:8080) started",
+            "监听端口：8080",
+        ] {
+            let m = Readiness::manual("");
+            m.observe(msg);
+            assert_eq!(m.candidate(), Some(8080), "{msg}");
+            assert_eq!(m.phase(5), "starting");
+            assert_eq!(m.phase(181), "unconfirmed");
+        }
+        for msg in [
+            "Server starting on :0",
+            "started on :65536",
+            "listen tcp :8080: bind: address already in use",
+            "Debugger listening on ws://127.0.0.1:9229",
+            "metrics listening on :9090",
+            "Redis running at 127.0.0.1:6379",
+            "GET http://localhost:8080",
+            "running on 192.168.1.2:8080",
+            "Server starting on :8080 failed",
+        ] {
+            assert_eq!(announced_port(msg), None, "{msg}");
+        }
+        for m in [
+            Readiness::manual("confirmed"),
+            Readiness::new(false, "App"),
+            Readiness::new(true, "dev"),
+        ] {
+            m.observe("Server starting on :8080");
+            assert_eq!(m.candidate(), None);
+            assert_eq!(m.phase(5), "starting");
+        }
+    }
     #[test]
     fn manual_commands_wait_for_the_configured_signal() {
         let blank = Readiness::manual("");

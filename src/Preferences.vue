@@ -76,7 +76,7 @@ const enabled = ref(false),
 const allowed = ref<string[]>(JSON.parse(localStorage.getItem('mcpProjects') || '[]'))
 const audit=ref<any[]>([])
 async function readAudit(){audit.value=await studio('audit')}
-const categories={files:'目录',logs:'读日志',control:'启停',edit:'编辑组合',confirm:'写操作需确认'}
+const categories={files:'目录',logs:'读日志',control:'启停与编辑锁',edit:'编辑组合',confirm:'写操作需确认'}
 function permit(root:string,k:string,enabled:boolean){grants.value[root]={...grants.value[root],[k]:enabled};sync()}
 const approved = computed(() => props.projects.filter((p) => allowed.value.includes(p.root)))
 const endpoint = 'http://127.0.0.1:38471/mcp'

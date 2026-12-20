@@ -193,7 +193,11 @@ aside .caption {
 .compact .table td { height: 36px; padding-block: 1px; }
 .meta { max-height: 28vh; overflow: auto; }
 .meta small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tree .service { line-height: 20px; align-items: center; }
+.service-row { position:relative; }
+.tree .service { line-height:20px; align-items:center; padding-right:32px; }
+.service-row .more-service { position:absolute; right:2px; top:50%; transform:translateY(-50%); width:26px; height:26px; min-height:0; padding:0; justify-content:center; color:var(--mut); opacity:0; pointer-events:none; }
+.service-row:hover .more-service, .service-row:focus-within .more-service, .more-service[aria-expanded=true] { opacity:1; pointer-events:auto; }
+@media (hover:none) { .service-row .more-service { opacity:1; pointer-events:auto; } }
 .tree .service .dot { position: relative; top: 1px; }
 .drop:hover { background: #daf6ec; border-color: #15886d; }
 .modal .drop { flex-shrink: 0; width: 100%; }
@@ -480,7 +484,7 @@ code {
   flex-shrink: 0;
   gap: 5px;
 }
-.console b {
+.console .bar b {
   margin: 0 8px;
 }
 .console .bar span,
@@ -506,7 +510,7 @@ code {
 }
 .output {
   font:
-    14px/1.8 Consolas,
+    var(--log-size, 14px)/var(--log-spacing, 1.65) Consolas,
     'Microsoft YaHei UI',
     monospace;
   flex: 1;
@@ -515,21 +519,36 @@ code {
   padding: 14px 19px;
 }
 .line {
-  display: grid;
-  gap: 15px;
-  grid-template-columns: 102px 36px minmax(0, 1fr);
+  display: flex;
+  align-items: baseline;
+  gap: 1.5ch;
 }
-.line time {
-  color: #8fa6be;
+.line:hover { background-color: #8dbbfc0d; }
+.line > time {
+  flex: none;
+  color: #94acc6;
+  white-space: nowrap;
 }
-.line b {
+.merged .line > strong { flex: 0 0 min(18vw, 23ch); }
+.line > b {
+  flex: 0 0 4ch;
+  margin: 0;
   color: #6fdcbc;
   font-weight: 500;
 }
-.line span {
+.line > span {
+  min-width: 0;
+  flex: 1;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.line em { font-style: normal; font-weight: 600; }
+.line .log-failure { color: #ff918e; background: #ff66661c; }
+.line .log-warning { color: #ffcd78; }
+.line .log-success { color: #6dedc0; }
+.line.info > b, .line .log-info { color: #90c7ff; }
+.line .log-url { font-weight: inherit; color: #7addff; }
+.line .log-custom { background: #664287; color: #fff1ff; border-radius: 2px; }
 .err b,
 .err span {
   color: #ff958c;
@@ -663,6 +682,14 @@ form p {
   width: 100%;
   color: var(--ink);
 }
+.optional-entries { flex:none; border:1px solid var(--line); border-radius:9px; font-size:14px; }
+.optional-entries summary { cursor:pointer; padding:10px 14px; font-weight:600; }
+.optional-entries > div { max-height:24vh; overflow:auto; }
+.modal .optional-entries label { display:flex; align-items:center; cursor:pointer; gap:12px; border-top:1px solid var(--line); padding:10px 14px; }
+.modal .optional-entries input { width:16px; height:16px; flex:none; margin:0; cursor:pointer; accent-color:var(--accent); }
+.optional-entries span { flex:1; overflow-wrap:anywhere; }
+.optional-entries small { display:block; line-height:1.6; max-width:100%; white-space:normal; }
+.optional-entries label > small { max-width:40%; }
 .modal .actions {
   border-top: 1px solid var(--line);
   padding-top: 18px;
@@ -758,7 +785,7 @@ form p {
     padding-left: 28px;
   }
   .output {
-    font-size: 13px;
+    padding: 10px 12px;
   }
   .line {
     gap: 9px;
@@ -814,9 +841,9 @@ form p {
 .output.nowrap .line {
   width: max-content;
   min-width: 100%;
-  grid-template-columns: 102px 36px max-content;
 }
-.output.nowrap .line span {
+.output.nowrap .line > span {
+  flex: none;
   white-space: pre;
   overflow-wrap: normal;
 }
@@ -949,6 +976,11 @@ form p {
 
 aside .caption .open-plans{width:auto;padding:0 4px;font-size:12px}
 .group-plan {margin-top:12px;font-size:13px}.group-plan summary{cursor:pointer;color:var(--accent-text)}.group-plan>.bar{margin-top:10px;flex-wrap:wrap}.group-plan .bar button{border:1px solid var(--line)}
+.source-note {flex:none;min-height:35px;margin:0 0 9px;padding:4px 10px;border-radius:8px;background:var(--tint);color:var(--accent-text);font-size:13px}
+.source-note span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.source-note button {min-height:26px;font-weight:600;color:inherit;border:1px solid currentColor;font-size:12px}
+.source-note.failed {background:#fff1ed;color:#a53b2c}
+.service .source-flag {flex:none;font:600 11px 'Microsoft YaHei UI',sans-serif;color:var(--side-accent);border:1px solid currentColor;border-radius:4px;padding:0 3px}
 .startup-note,.scan-diff{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;flex:none;line-height:22px}
 .studio-block{padding:12px 14px;background:var(--soft);border-radius:10px;overflow-wrap:anywhere}
 .studio-block>summary{font-weight:600;cursor:pointer;color:var(--accent-text)}.studio-block>.bar{margin-top:9px;flex-wrap:wrap}.studio-block button:not(.primary){background:var(--surface);border:1px solid var(--line)}.studio-block .bar input:not([type=checkbox]){width:auto;flex:1;margin:0}.studio-block p{line-height:1.5}.studio-block input[type=checkbox]{width:15px;margin:0}.studio-block label{display:flex;align-items:center;gap:5px}.studio-block small{display:block;margin-top:6px;line-height:1.6}

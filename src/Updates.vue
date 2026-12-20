@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import {ref} from 'vue'
+import {ref,watch} from 'vue'
 import {automatic,current,latest,versions,checking,updating,checkUpdates,installUpdate,notice,percent} from './updates'
 import {studio} from './studio'
 const file=ref(''),expected=ref(''),busy=ref(false),message=ref(''),confirm=ref('')
+watch(latest,()=>{confirm.value=''})
+watch([file,expected],()=>{message.value=''},{flush:'sync'})
 async function verify(){busy.value=true;message.value='';try{
- const hash=await studio('verify',{file:file.value.trim().replace(/^"|"$/g,'')})
+ const source=file.value, digest=expected.value
+ const hash=await studio('verify',{file:source.trim().replace(/^"|"$/g,'')})
+ if(file.value!==source||expected.value!==digest)return
  message.value=hash===expected.value.trim().toLowerCase()?'校验一致，可退出应用后运行安装包':'校验不一致，请勿安装 · 实际值 '+hash
 }catch(e){message.value=String(e)}finally{busy.value=false}}
-async function copy(a:any){await navigator.clipboard.writeText(a.browser_download_url);expected.value=(a.digest||'').replace(/^sha256:/,'');message.value='链接已复制'}
+async function copy(a:any){try{await navigator.clipboard.writeText(a.browser_download_url);expected.value=(a.digest||'').replace(/^sha256:/,'');message.value='链接已复制'}catch{message.value='复制失败，请检查剪贴板权限'}}
 </script>
 <template>
 <section class="studio-block updates">

@@ -136,8 +136,10 @@ fn expired_volume(e: &fs::DirEntry) -> bool {
         return false;
     };
     static HEADER: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
-        regex::bytes::Regex::new(r"^\d{2}:\d{2}:\d{2}\.\d{3} \[(OUT|ERR|WARN|SYSTEM|PROGRESS)\] ")
-            .unwrap()
+        regex::bytes::Regex::new(
+            r"^\d{2}:\d{2}:\d{2}\.\d{3} \[(OUT|ERR|INFO|WARN|SYSTEM|PROGRESS)\] ",
+        )
+        .unwrap()
     });
     HEADER.is_match(&buf[..n])
 }
@@ -422,6 +424,38 @@ pub async fn log_settings(
 mod tests {
     use super::*;
     #[test]
+    fn history_keeps_long_matches_and_identity_after_rename() {
+        let base = std::env::temp_dir().join(format!(
+            "dp-history-{}",
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let cfg = Settings::load(&base).unwrap();
+        let date = "2026-12-19";
+        let folder = cfg
+            .directory
+            .join(Target::new("project", "demo", "before").subdir)
+            .join(date);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("001.log"),
+            format!(
+                "12:00:00.000 [OUT] first\n12:00:00.001 [OUT] {}tail\n12:00:00.002 [ERR] 2026/12/19 12:00:00 Server starting\n12:00:00.003 [ERR] 2026/12/19 12:00:00 Server failed\n12:00:00.004 [INFO] ok\n",
+                "测".repeat(9000)
+            ),
+        )
+        .unwrap();
+        let ids = vec![("project".into(), "demo".into(), "after".into())];
+        let all = read_history(&cfg, ids.clone(), date, "", 0).unwrap();
+        let filtered = read_history(&cfg, ids, date, "tail", 0).unwrap();
+        assert_eq!(all[2].1.kind, "info");
+        assert_eq!(all[3].1.kind, "err");
+        assert_eq!(all[4].1.kind, "info");
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].1.text.ends_with("tail"));
+        assert_eq!(filtered[0].1.archive_key, all[1].1.archive_key);
+        fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
     fn retention_and_overrides() {
         let base = std::env::temp_dir().join(format!("dp-retention-{}", std::process::id()));
         let mut config: Settings = serde_json::from_value(
@@ -519,26 +553,54 @@ pub async fn history(
         .ok_or("日志不可用")?
         .settings
         .clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        use std::io::{BufRead, BufReader};
-        let date = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d")
-            .map_err(|_| "请选择日期")?
-            .format("%Y-%m-%d")
-            .to_string();
-        let mut results = Vec::new();
-        let mut seq = 0;
-        let ctx = context.min(10);
-        let q = keyword.to_lowercase();
-        for (root, dir, name) in ids {
-            let id = format!("{root}|{dir}");
-            let target = Target::new(&root, &dir, &name);
-            let path = cfg
-                .projects
-                .get(&root)
-                .unwrap_or(&cfg.directory)
-                .join(target.subdir)
-                .join(&date);
-            if path.ancestors().take(3).any(|p| p.is_symlink()) || !path.is_dir() {
+    tauri::async_runtime::spawn_blocking(move || read_history(&cfg, ids, &day, &keyword, context))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn read_history(
+    cfg: &Settings,
+    ids: Vec<(String, String, String)>,
+    day: &str,
+    keyword: &str,
+    context: usize,
+) -> Result<Vec<(String, crate::manager::Line)>, String> {
+    use std::io::{BufRead, BufReader};
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .map_err(|_| "请选择日期")?
+        .format("%Y-%m-%d")
+        .to_string();
+    // Keep complete records within a bounded response, including very long matching lines.
+    let mut results = std::collections::BTreeMap::new();
+    let mut bytes = 0;
+    let mut push = |item: (String, crate::manager::Line)| {
+        bytes += item.1.text.len();
+        results.insert((item.1.time.clone(), item.1.seq), item);
+        while results.len() > 1200 || (bytes > 12 * 1024 * 1024 && results.len() > 1) {
+            bytes -= results.pop_first().unwrap().1 .1.text.len();
+        }
+    };
+    let mut seq = 0;
+    let ctx = context.min(10);
+    let q = keyword.to_lowercase();
+    for (root, dir, name) in ids {
+        let id = format!("{root}|{dir}");
+        let target = Target::new(&root, &dir, &name);
+        let base = cfg.projects.get(&root).unwrap_or(&cfg.directory);
+        let project = base.join(target.subdir.parent().unwrap());
+        if !project.is_dir() || project.is_symlink() {
+            continue;
+        }
+        // The module label is editable. Its directory suffix is derived from the stable service ID.
+        let suffix = segment("", &dir);
+        let modules = archive_dirs(&project).map_err(|e| e.to_string())?;
+        let mut folders = modules
+            .filter(|p| p.file_name().unwrap().to_string_lossy().ends_with(&suffix))
+            .collect::<Vec<_>>();
+        folders.sort();
+        for folder in folders {
+            let path = folder.join(&date);
+            if path.is_symlink() || !path.is_dir() {
                 continue;
             }
             let mut files = fs::read_dir(path)
@@ -557,8 +619,16 @@ pub async fn history(
             let mut recent = std::collections::VecDeque::new();
             let mut after = 0;
             for f in files {
-                for line in
-                    BufReader::new(fs::File::open(f.path()).map_err(|e| e.to_string())?).lines()
+                let volume = format!(
+                    "{}/{}/{}",
+                    folder.file_name().unwrap().to_string_lossy(),
+                    date,
+                    f.file_name().to_string_lossy()
+                );
+                for (index, line) in
+                    BufReader::new(fs::File::open(f.path()).map_err(|e| e.to_string())?)
+                        .lines()
+                        .enumerate()
                 {
                     let row = line.map_err(|e| e.to_string())?;
                     let Some((time, data)) = row.split_once(" [") else {
@@ -571,18 +641,25 @@ pub async fn history(
                     let item = (
                         id.clone(),
                         crate::manager::Line {
+                            archive_key: Some(format!("{volume}:{index}")),
                             seq,
                             time: time.into(),
-                            kind: kind.to_lowercase(),
-                            text: text.chars().take(8192).collect(),
+                            kind: if kind == "ERR" {
+                                crate::terminal::stderr_level(text).into()
+                            } else {
+                                kind.to_lowercase()
+                            },
+                            text: text.into(),
                         },
                     );
                     if q.is_empty() || row.to_lowercase().contains(&q) {
-                        results.extend(recent.drain(..));
-                        results.push(item);
+                        for prev in recent.drain(..) {
+                            push(prev);
+                        }
+                        push(item);
                         after = ctx;
                     } else if after > 0 {
-                        results.push(item);
+                        push(item);
                         after -= 1
                     } else if ctx > 0 {
                         recent.push_back(item);
@@ -590,20 +667,13 @@ pub async fn history(
                             recent.pop_front();
                         }
                     }
-                    if results.len() > 2400 {
-                        results.sort_by_key(|(_, l)| (l.time.clone(), l.seq));
-                        results.drain(..1200);
-                    }
                 }
             }
         }
-        results.sort_by_key(|(_, l)| (l.time.clone(), l.seq));
-        results.drain(..results.len().saturating_sub(1200));
-        for (i, (_, line)) in results.iter_mut().enumerate() {
-            line.seq = i as u64 + 1;
-        }
-        Ok(results)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    }
+    let mut rows: Vec<_> = results.into_values().collect();
+    for (i, (_, line)) in rows.iter_mut().enumerate() {
+        line.seq = i as u64 + 1;
+    }
+    Ok(rows)
 }

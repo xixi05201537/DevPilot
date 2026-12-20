@@ -17,6 +17,8 @@ pub struct Manual {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Service {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub runtime: Value,
     pub dir: String,
@@ -47,6 +49,8 @@ pub struct Group {
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional: Vec<(Service, String)>,
     #[serde(default)]
     pub permissions: Value,
     pub root: String,
@@ -93,38 +97,150 @@ pub fn artifact(dir: &Path, kind: &str) -> Option<PathBuf> {
         })
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
-fn main_class(dir: &Path, depth: usize, spring: bool) -> Option<String> {
-    if depth > 22 {
-        return None;
-    }
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            if let Some(c) = main_class(&path, depth + 1, spring) {
-                return Some(c);
-            }
-        } else if ft.is_file() && path.extension().is_some_and(|e| e == "java") {
-            let s = read(&path);
-            if (spring && !s.contains("@SpringBootApplication")) || !java_main(&s) {
-                continue;
-            }
-            let pkg = value(&s, r"(?m)^\s*package\s+([\w.]+)\s*;");
-            let name = path.file_stem()?.to_str()?;
-            return Some(if pkg.is_empty() {
-                name.into()
-            } else {
-                format!("{pkg}.{name}")
-            });
-        }
-    }
-    None
+struct Entry {
+    class: String,
+    spring: bool,
+    priority: u8,
+    reason: &'static str,
+}
+
+// Read only production sources. Ignore commented-out methods and Java literals.
+fn java_code(text: &str) -> std::borrow::Cow<'_, str> {
+    static SKIP: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?s)/\*.*?\*/|//[^\r\n]*|""".*?"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#)
+            .unwrap()
+    });
+    SKIP.replace_all(text, " ")
 }
 fn java_main(text: &str) -> bool {
     static MAIN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"\b(?:public\s+static|static\s+public)\s+void\s+main\s*\(").unwrap()
+        Regex::new(r"\b(?:public\s+static|static\s+public)\s+(?:final\s+)?void\s+main\s*\(\s*(?:final\s+)?(?:java\.lang\.)?String\s*(?:(?:\[\s*\]|\.\.\.)\s*[\w$]+|[\w$]+\s*\[\s*\])\s*\)").unwrap()
     });
     MAIN.is_match(text)
+}
+fn utility_entry(class: &str) -> bool {
+    let name = class.rsplit('.').next().unwrap_or(class);
+    [
+        "Util",
+        "Utils",
+        "Tool",
+        "Tools",
+        "Helper",
+        "Test",
+        "Tests",
+        "Demo",
+        "Example",
+        "Sample",
+        "Benchmark",
+        "TestMain",
+        "DemoMain",
+        "ExampleMain",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+        || class.split('.').any(|s| {
+            matches!(
+                s,
+                "util"
+                    | "utils"
+                    | "tools"
+                    | "test"
+                    | "tests"
+                    | "demo"
+                    | "examples"
+                    | "example"
+                    | "samples"
+                    | "benchmark"
+            )
+        })
+}
+fn java_entries(dir: &Path, depth: usize, out: &mut Vec<Entry>) {
+    if depth > 22 || dir.is_symlink() {
+        return;
+    }
+    static PACKAGE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?m)^\s*package\s+([\w.]+)\s*;").unwrap());
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        let path = e.path();
+        if ft.is_dir() {
+            java_entries(&path, depth + 1, out);
+            continue;
+        }
+        if !ft.is_file() || path.extension().is_none_or(|x| x != "java") {
+            continue;
+        }
+        let text = read(&path);
+        if !text.contains("main") {
+            continue;
+        }
+        let code = java_code(&text);
+        if !java_main(&code) {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        let class = PACKAGE
+            .captures(&code)
+            .map_or_else(|| name.to_string(), |c| format!("{}.{name}", &c[1]));
+        let spring = code.contains("@SpringBootApplication")
+            || code.contains("@org.springframework.boot.autoconfigure.SpringBootApplication")
+            || code.contains("SpringApplication.run(");
+        out.push(Entry {
+            class,
+            spring,
+            priority: 0,
+            reason: "",
+        });
+    }
+}
+fn ranked_entries(folder: &Path, kind: &str, vs: &Value, multi: bool) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    java_entries(&folder.join("src/main/java"), 0, &mut entries);
+    if entries.is_empty() {
+        return entries;
+    }
+    let build = read(folder.join("build.gradle")) + &read(folder.join("build.gradle.kts"));
+    let pom = read(folder.join("pom.xml"));
+    let declared = if kind == "Maven" {
+        value(
+            &pom,
+            r"<(?:mainClass|start-class|exec.mainClass)>\s*([\w.$]+)\s*</",
+        )
+    } else {
+        value(
+            &build,
+            r#"(?:mainClass(?:Name)?\s*=|mainClass\.set\()\s*["']([\w.$]+)["']"#,
+        )
+    };
+    let count = entries.len();
+    for e in &mut entries {
+        let configured = declared == e.class
+            || vs["configurations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|v| v["mainClass"] == e.class);
+        let name = e.class.rsplit('.').next().unwrap_or_default();
+        (e.priority, e.reason) = if e.spring {
+            (0, "")
+        } else if configured {
+            (1, "")
+        } else if utility_entry(&e.class) {
+            (4, "工具、示例或测试入口")
+        } else if ["Main", "Application", "Server", "Launcher", "App", "Cli"]
+            .iter()
+            .any(|s| name.ends_with(s))
+            || (!multi && count == 1)
+        {
+            (2, "")
+        } else {
+            (3, "未声明为应用入口的 main 方法")
+        };
+    }
+    entries.sort_by(|a, b| (a.priority, &a.class).cmp(&(b.priority, &b.class)));
+    entries
 }
 
 fn maven_modules(root: &Path, path: &Path, result: &mut Vec<(String, String)>, depth: u8) {
@@ -195,6 +311,7 @@ fn discover(root: &Path, name: &str, services: &mut Vec<Service>) {
             id.to_owned()
         };
         services.push(Service {
+            module_dir: None,
             runtime: Value::Null,
             dir: format!("@manual/auto-{kind}-{id}"),
             name: title,
@@ -236,7 +353,12 @@ fn discover(root: &Path, name: &str, services: &mut Vec<Service>) {
         files.iter().any(|f| {
             f.ends_with(".go") && !f.ends_with("_test.go") && {
                 let text = read(dir.join(f));
-                text.contains("package main") && text.contains("func main(")
+                let ignored = text
+                    .lines()
+                    .map(str::trim)
+                    .take_while(|line| !line.starts_with("package "))
+                    .any(|line| matches!(line, "//go:build ignore" | "// +build ignore"));
+                !ignored && text.contains("package main") && text.contains("func main(")
             }
         })
     };
@@ -324,7 +446,7 @@ fn discover(root: &Path, name: &str, services: &mut Vec<Service>) {
         if has("build.gradle") || has("build.gradle.kts") {
             let script = read(root.join("build.gradle")) + &read(root.join("build.gradle.kts"));
             if script.contains("application")
-                && main_class(&root.join("src/main/java"), 0, false).is_some()
+                && !ranked_entries(root, "Gradle", &Value::Null, false).is_empty()
             {
                 let tool = if cfg!(windows) && has("gradlew.bat") {
                     "gradlew.bat"
@@ -337,7 +459,7 @@ fn discover(root: &Path, name: &str, services: &mut Vec<Service>) {
             }
         } else {
             for file in files.iter().filter(|s| s.ends_with(".java")) {
-                if java_main(&read(root.join(file))) {
+                if java_main(&java_code(&read(root.join(file)))) {
                     add(
                         "Java",
                         file.trim_end_matches(".java"),
@@ -437,26 +559,24 @@ pub fn scan(path: String) -> Result<Project, String> {
     };
     let mut services = vec![];
     let mut names = HashMap::new();
-    for (dir, kind) in directories(&root) {
+    let mut optional = Vec::new();
+    let modules = directories(&root);
+    let multi = modules.len() > 1;
+    for (dir, kind) in modules {
         let folder = root.join(&dir);
-        let build = read(folder.join("build.gradle"));
-        let declared = value(&build, r#"container\.mainClass\s*=\s*["']([\w.]+)"#);
-        let src = folder.join("src/main/java");
-        let mut plain = false;
-        let class =
-            if !declared.is_empty() && src.join(declared.replace('.', "/") + ".java").is_file() {
-                declared
-            } else if let Some(c) = main_class(&src, 0, true) {
-                c
-            } else if kind == "Maven" {
-                let Some(c) = main_class(&src, 0, false) else {
-                    continue;
-                };
-                plain = true;
-                c
-            } else {
-                continue;
-            };
+        let entries = ranked_entries(&folder, &kind, &vs, multi);
+        let Some(primary) = entries.first() else {
+            continue;
+        };
+        // Gradle bootJar launches its manifest entry only. Plain Gradle apps use the run task.
+        if kind == "Gradle"
+            && !primary.spring
+            && !read(folder.join("build.gradle")).contains("container.mainClass")
+        {
+            continue;
+        }
+        let plain = !primary.spring && kind == "Maven";
+        let class = primary.class.clone();
         let conf = [
             "bootstrap.yml",
             "application.yml",
@@ -500,7 +620,8 @@ pub fn scan(path: String) -> Result<Project, String> {
             }
         }
         let jar = artifact(&folder, &kind).map(|p| p.to_string_lossy().into_owned());
-        services.push(Service {
+        let service = Service {
+            module_dir: None,
             runtime: Value::Null,
             dir,
             kind,
@@ -515,7 +636,46 @@ pub fn scan(path: String) -> Result<Project, String> {
             jar,
             args: None,
             manual: None,
-        })
+        };
+        if service.kind == "Maven" {
+            for entry in entries.iter().skip(1) {
+                let mut alt = service.clone();
+                alt.module_dir = Some(service.dir.clone());
+                alt.dir = format!("{}#main={}", service.dir, entry.class);
+                alt.name = format!(
+                    "{} · {}",
+                    service.name,
+                    entry.class.rsplit('.').next().unwrap_or_default()
+                );
+                alt.class = entry.class.clone();
+                alt.heap = None;
+                if !entry.spring {
+                    alt.module = "Java".into();
+                    alt.port = None;
+                    alt.extra = None;
+                    alt.ports.clear();
+                    alt.profile.clear();
+                }
+                if entry.priority <= 1 {
+                    services.push(alt)
+                } else {
+                    optional.push((
+                        alt,
+                        if entry.reason.is_empty() {
+                            "同模块的其他主类"
+                        } else {
+                            entry.reason
+                        }
+                        .into(),
+                    ));
+                }
+            }
+        }
+        if primary.priority >= 3 && service.kind == "Maven" {
+            optional.push((service, primary.reason.into()))
+        } else {
+            services.push(service)
+        }
     }
     let mut groups = vec![];
     for g in vs["compounds"].as_array().into_iter().flatten() {
@@ -552,6 +712,7 @@ pub fn scan(path: String) -> Result<Project, String> {
             "npm"
         };
         services.push(Service {
+            module_dir: None,
             runtime: Value::Null,
             dir: "@web".into(),
             name: pkg["name"].as_str().unwrap_or(&name).into(),
@@ -569,7 +730,15 @@ pub fn scan(path: String) -> Result<Project, String> {
         })
     }
     discover(&root, &name, &mut services);
-    if services.is_empty() {
+    services.retain(|s| {
+        if s.kind == "Java" && s.dir != "@manual/auto-Java-" && utility_entry(&s.name) {
+            optional.push((s.clone(), "工具、示例或测试入口".into()));
+            false
+        } else {
+            true
+        }
+    });
+    if services.is_empty() && optional.is_empty() {
         return Err("未找到常见启动入口。可切换到「手动添加」，指定工作目录和命令。".into());
     }
     let order = ["support", "ns", "admin", "data", "api"];
@@ -585,6 +754,7 @@ pub fn scan(path: String) -> Result<Project, String> {
         )
     });
     Ok(Project {
+        optional,
         permissions: Value::Null,
         root: root.to_string_lossy().into_owned(),
         name,

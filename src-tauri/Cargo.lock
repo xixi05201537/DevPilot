@@ -608,6 +608,7 @@ dependencies = [
  "sha2",
  "tauri",
  "tauri-build",
+ "tempfile",
  "tokio",
  "windows",
  "windows-sys 0.61.2",

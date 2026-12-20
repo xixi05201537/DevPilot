@@ -3,6 +3,8 @@ mod ai;
 mod archive;
 mod desktop;
 mod folders;
+mod live_java;
+mod local_listener;
 mod manager;
 mod maven;
 mod mcp;
@@ -49,6 +51,17 @@ async fn control(state: State<'_, Shared>, spec: Spec, op: String) -> Result<(),
     tauri::async_runtime::spawn_blocking(move || manager.lock().unwrap().action(spec, &op))
         .await
         .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn unlock_edits(
+    window: tauri::WebviewWindow,
+    state: State<'_, Shared>,
+    id: String,
+) -> Result<usize, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口解除编辑锁".into());
+    }
+    state.lock().unwrap().end_edit(&id, None)
 }
 #[tauri::command]
 async fn run_group(
@@ -120,6 +133,7 @@ fn main() {
         system::log_window,
         control,
         run_group,
+        unlock_edits,
         merged_logs,
         snapshot,
         mcp::configure_mcp,
@@ -147,6 +161,7 @@ fn main() {
         system::log_window,
         control,
         run_group,
+        unlock_edits,
         merged_logs,
         snapshot,
         mcp::configure_mcp,

@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import MergedLogs from './MergedLogs.vue'
+import LogDisplay from './LogDisplay.vue'
+import LogMessage from './LogMessage'
+import { display, logStyle, zoomWheel } from './logDisplay'
 import { utility,launchService,defaults,type Profile,type Policy,type Stats } from './runtime'
 import { chooseTheme,themes,setColor,channels } from './theme'
 import Hub from './Hub.vue'
@@ -23,6 +26,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 
 type Service = {
+  optionalChosen?: boolean
+  module_dir?: string
   policy?:Policy
   dir: string
   name: string
@@ -39,6 +44,7 @@ type Service = {
   manual?: { command: string; ready: string; mcp: boolean }
 }
 type Project = GroupData & {
+  excludedDirs?: string[]
   profileConfig?:Profile
   root: string
   name: string
@@ -48,6 +54,7 @@ type Project = GroupData & {
 }
 type Status = Stats & {
   startup_ms?:number;last_failure?:string;
+  edits?:number; changed?:boolean; rebuilding?:boolean; build_error?:string;
   phase: string
   pid: number | null
   seconds: number
@@ -79,7 +86,7 @@ function defaultOrder(p: Project) {
 }
 projects.value.forEach(defaultOrder)
 if (projects.value.length) localStorage.setItem('projects', JSON.stringify(projects.value))
-const root = ref(load('root') || projects.value[0]?.root || '')
+const root = ref(projects.value.find(p=>p.root===load('root'))?.root || projects.value[0]?.root || '')
 const project = computed(() => projects.value.find((p) => p.root === root.value))
 const list = computed(() => project.value?.services || [])
 const imported = computed(() => project.value ? importedGroups(project.value) : [])
@@ -126,8 +133,26 @@ const key = (s: Service) => root.value + '|' + s.dir
 const activeId = computed(() => (selected.value ? key(selected.value) : ''))
 const state = (s: Service): Status =>
   states.value[key(s)] || { phase: 'stopped', pid: null, seconds: 0, memory: null, cpu: null }
-const live = (s: Service) => !!state(s).pid || ['waiting','retrying'].includes(state(s).phase)
-const label = (s: Service) => labels[state(s).phase]
+const isBusy = (st?: {pid?:number|null;phase:string}) => !!st && (!!st.pid || ['waiting','retrying','building','installing','starting','running','active','unconfirmed'].includes(st.phase))
+const live = (s: Service) => isBusy(state(s))
+const label = (s: Service) => {
+  const st = state(s)
+  return st.phase === 'starting' && st.detected_port ? '正在检测服务' : labels[st.phase]
+}
+function sourceNote(st?:Status){
+  if(st?.edits)return 'MCP 已登记 '+st.edits+' 个编辑任务，启动和重启已锁定'
+  if(st?.rebuilding)return '正在编译新版本，原服务继续运行'
+  if(st?.build_error)return st.build_error
+  if(st?.changed)return '检测到源码或构建配置变化，等待确认重启'
+  return ''
+}
+async function unlockEdits(){
+ const id=activeId.value
+ if(pending.value||!id)return
+ pending.value=true
+ try{await invoke('unlock_edits',{id});dialog();await poll();notify('已解除编辑锁，服务未重启')}
+ catch(e){problem.value=String(e)}finally{pending.value=false}
+}
 const serviceState = (p: Project,s:Service) => states.value[p.root + '|' + s.dir]
 const treePhase = (p: Project,s:Service) => serviceState(p,s)?.phase || 'stopped'
 const searched = computed(() => {
@@ -138,12 +163,16 @@ const searched = computed(() => {
 })
 const visible = computed(() => new Map(projects.value.map(p=>[p.root,(searched.value.get(p.root)||[]).filter(s=>{
   const st=serviceState(p,s)
-  return !filter.value || (filter.value==='idle' ? !st?.pid : filter.value==='live' ? !!st?.pid : treePhase(p,s)===filter.value)
+  return !filter.value || (filter.value==='idle' ? !isBusy(st) : filter.value==='live' ? !!st?.pid : treePhase(p,s)===filter.value)
 })])))
 function filterCounts(items:Project[]) {
   const counts:Record<string,number>={'':0}
   for(const p of items) for(const s of searched.value.get(p.root) || []) {
-    for(const k of ['',serviceState(p,s)?.pid?'live':'idle',treePhase(p,s)]) counts[k]=(counts[k]||0)+1
+    const st=serviceState(p,s)
+    const filters=['',treePhase(p,s)]
+    if (st?.pid) filters.push('live')
+    if (!isBusy(st)) filters.push('idle')
+    for(const k of filters) counts[k]=(counts[k]||0)+1
   }
   return counts
 }
@@ -180,7 +209,7 @@ const catalog = computed(()=>new Map(projects.value.flatMap(p=>p.services.map(s=
 const merged = ref<{title:string;sources:Source[];history?:boolean}>()
 const approval=ref<any>()
 async function answerMcp(accept:boolean){if(!approval.value)return;const {request}=approval.value;approval.value=null;await invoke('group_reply',{request,error:accept?'':'用户拒绝操作'})}
-const launcher=ref(''),planName=ref(''),templateName=ref(''),removalInfo=ref(''),scanDiff=ref('')
+const launcher=ref(''),planName=ref(''),templateName=ref(''),removalInfo=ref('')
 const aggregate=ref(true),launchChoice=ref('start')
 function savePlan(g:typeof groupRows.value[number]){
  const name=planName.value.trim()||g.name
@@ -192,7 +221,7 @@ function savePlan(g:typeof groupRows.value[number]){
 function awaitLayout(){return {width:window.innerWidth,height:window.innerHeight}}
 async function launchPlan(p:any,op:string){
  const items=p.ids.map((id:string)=>catalog.value.get(id));if(items.some((i:any)=>!i))return notify('工作区含已移除的服务，请重新保存')
- launcher.value='';openById(p.current);await nextTick();flat.value=p.flat;wrap.value=p.wrap;filter.value=p.filter;search.value=p.search;logFilter.value=p.log;errorsOnly.value=p.errors;expanded.value=[...p.expanded];localStorage.logWrap=p.wrap?'on':'off'
+ launcher.value='';openById(p.current);await nextTick();view(p.flat);wrap.value=p.wrap;filter.value=p.filter;search.value=p.search;logFilter.value=p.log;errorsOnly.value=p.errors;expanded.value=[...p.expanded];localStorage.logWrap=p.wrap?'on':'off'
  if(p.layout)invoke('resize_main',p.layout).catch(()=>{})
  if(op==='start'){
  for(const e of p.env){const owner=projects.value.find(v=>v.root===e.root);if(owner){owner.profileConfig??=defaults();Object.assign(owner.profileConfig,{mode:e.mode,node:e.node,maven:e.maven});owner.jdk=e.jdk}}
@@ -202,7 +231,7 @@ async function launchPlan(p:any,op:string){
 function saveTemplate(){const p=project.value;if(!p)return;const name=templateName.value.trim()||p.name
  const commands=p.services.filter(s=>s.manual).map(s=>({name:s.name,command:s.manual!.command,ready:s.manual!.ready}));const rules=p.services.filter(s=>!s.manual).map(s=>({name:s.name,kind:s.kind,profile:s.profile,heap:s.heap,policy:s.policy}))
  templates.value=[{name,commands,rules},...templates.value.filter(t=>t.name!==name)];notify('模板已保存');templateName.value=''}
-function applyTemplate(t:any){const p=project.value;if(!p)return notify('请选择项目');for(const s of p.services){const rule=t.rules.find((r:any)=>r.name===s.name&&r.kind===s.kind);if(rule&&!s.manual)Object.assign(s,JSON.parse(JSON.stringify(rule)))}
+function applyTemplate(t:any){const p=project.value;if(!p)return notify('请选择项目');for(const s of p.services){const rule=t.rules.find((r:any)=>r.name===s.name&&r.kind===s.kind);if(rule&&!s.manual)Object.assign(s,JSON.parse(JSON.stringify(rule)),{args:s.args??''})}
  for(const c of t.commands){if(p.services.some(s=>s.name===c.name))continue;p.services.push({dir:'@manual/'+crypto.randomUUID(),name:c.name,kind:'Shell',class:'',module:'模板',profile:'',heap:null,port:null,extra:null,jar:null,manual:{command:c.command,ready:c.ready,mcp:false}})}persist();launcher.value='';notify('已应用同名服务规则和缺少的手动命令，请核对配置')}
 function command(id:string,op:string){launcher.value='';openById(id);const i=catalog.value.get(id);if(!i)return;if(op==='历史日志'){merged.value={title:i.title,sources:[i],history:true};return}const action=({'启动':'start','重启':'restart','停止':'stop'} as Record<string,string>)[op];if(action)act(action,[i.s])}
 function mergeSelection() {
@@ -216,7 +245,7 @@ const groupRows = computed(() => groups.value.map(entry => {
     const {p,s}=member
     const alias=entry.group.aliases?.[id]
     const st=states.value[id]
-    return [{...member,title:p.name+' / '+(alias||s.name),phase:st?.phase||'stopped',busy:!!st?.pid||st?.phase==='waiting'||st?.phase==='retrying'}]
+    return [{...member,title:p.name+' / '+(alias||s.name),phase:st?.phase||'stopped',busy:isBusy(st)}]
   })
   return { entry, name:entry.group.name, items, custom:!entry.key, missing:ids.length-items.length,
     cross:items.some(i=>i.p.root!==root.value),
@@ -249,10 +278,11 @@ const details = computed(() => {
     [s.manual || s.dir === '@web' ? '启动命令' : '启动类', s.manual?.command || (s.dir === '@web' ? s.kind + ' run ' + s.class : s.class)],
     ['进程 ID',status.value?.pid || '—']
   ]
-  if(s.port)rows.push(['HTTP 端口',s.port])
+  if(status.value?.detected_port) rows.push(['自动识别端口',status.value.detected_port])
+  else if(s.port)rows.push(['HTTP 端口',s.port])
   if(s.extra)rows.push(['XXL-JOB 端口',s.extra])
   for(const [name,port] of Object.entries(s.ports || {})) if(port)rows.push([name + ' 端口',port])
-  if(s.manual) rows.push(['启动成功关键词',s.manual.ready || '自动识别'],['工作目录',root.value])
+  if(s.manual) rows.push(['就绪判断',s.policy?.health ? s.policy.health.toUpperCase() + ' 健康检查' : s.manual.ready || '自动识别日志与端口'],['工作目录',root.value])
   return rows
 })
 const info = computed(() =>
@@ -327,12 +357,12 @@ function persist() {
   localStorage.setItem('root', root.value)
   localStorage.setItem('current', current.value)
 }
-const projectMenu = ref<{ p: Project; left: number; top: number }>()
+const projectMenu = ref<{ p: Project; s?: Service; left: number; top: number }>()
 const menuBox = ref<HTMLDivElement>()
 const cancelRemove = ref<HTMLButtonElement>()
-function showMenu(p: Project, event: MouseEvent) {
+function showMenu(p: Project, event: MouseEvent, s?:Service) {
   const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  projectMenu.value = {p, left:Math.max(8, bounds.right - 170), top:Math.min(bounds.bottom + 5, innerHeight - 144)}
+  projectMenu.value = {p, s, left:Math.max(8, bounds.right - 170), top:Math.min(bounds.bottom + 5, innerHeight - 144)}
   nextTick(() => menuBox.value?.querySelector('button')?.focus())
 }
 function showBatch(tab: 'services' | 'groups', p?:Project) {
@@ -343,22 +373,38 @@ function showBatch(tab: 'services' | 'groups', p?:Project) {
   hub.value = ''
   batch.value = true
 }
-function confirmRemoval(p: Project) {
+function confirmRemoval(p: Project, s?:Service) {
   projectMenu.value = undefined
   dialog('remove')
   removal.value = p
+  removalService.value = s
   removalInfo.value='';invoke<any>('log_settings',{settings:null}).then(v=>{if(removal.value===p)removalInfo.value=v.projects[p.root]||v.directory}).catch(()=>{})
   nextTick(() => cancelRemove.value?.focus())
 }
 const removal = ref<Project>()
+const removalService = ref<Service>()
+const removalDependencies = computed(() => {
+  if (!removal.value || !removalService.value) return []
+  const id = removal.value.root + '|' + removalService.value.dir
+  const combos = projects.value.flatMap(p => [...effectiveImports(p), ...(p.custom || [])]
+    .filter(g => memberIds(g,p.root).includes(id)).map(g => p.name + ' / ' + g.name))
+  return [...combos, ...plans.value.filter(plan => plan.ids?.includes(id)).map(plan => '工作区 ' + plan.name)]
+})
 const busyServices = computed(() => {
   const p = removal.value
   return p?.services.filter(s => {
+    if (removalService.value && s.dir !== removalService.value.dir) return false
     const state = serviceState(p, s)
-    return state?.pid || ['retrying','waiting','building', 'installing', 'starting'].includes(state?.phase)
+    return isBusy(state) || !!state?.edits
   }) || []
 })
-async function removeProject() {
+function clearShortcuts(keep: (id:string) => boolean) {
+  stars.value = stars.value.filter(keep)
+  recent.value = recent.value.filter(keep)
+  localStorage.stars=JSON.stringify(stars.value)
+  localStorage.recent=JSON.stringify(recent.value)
+}
+async function removeFromList() {
   const p = removal.value
   if (!p || pending.value || running.value) return
   pending.value = true
@@ -368,8 +414,28 @@ async function removeProject() {
     const [latest] = await invoke<[Record<string, Status>, Line[]]>('snapshot', {id:'', after:0})
     states.value = latest
     if (busyServices.value.length || modal.value !== 'remove') return
+    const s = removalService.value
+    if (s) {
+      if (p.services.length <= 1 || !p.services.includes(s)) return
+      const id = p.root + '|' + s.dir
+      const selectedRemoved = activeId.value === id
+      p.services = p.services.filter(item => item.dir !== s.dir)
+      if (!s.manual || s.dir.startsWith('@manual/auto-')) {
+        p.excludedDirs = [...new Set([...(p.excludedDirs || []), s.dir])]
+      }
+      if (root.value === p.root) {
+        checked.value = checked.value.filter(dir => dir !== s.dir)
+        if (selectedRemoved) current.value = p.services[0].dir
+      }
+      clearShortcuts(key => key !== id)
+      persist()
+      dialog()
+      notify('已从 ' + p.name + ' 移除 ' + s.name + '，文件和日志已保留')
+      return
+    }
     projects.value = projects.value.filter(item => item.root !== p.root)
     expanded.value = expanded.value.filter(id => id !== p.root)
+    clearShortcuts(id => !id.startsWith(p.root+'|'))
     delete hidden.value[p.root]
     if (root.value === p.root) {
       root.value = projects.value[0]?.root || ''
@@ -426,7 +492,7 @@ function switchBatchProject(id:string) {
 function switchProject(id: string, keepFilter = false) {
   if(!expanded.value.includes(id)) expanded.value.push(id)
   root.value = id
-  current.value = list.value.find((s) => s.name === 'sa-admin')?.dir || list.value[0]?.dir || ''
+  current.value = list.value[0]?.dir || ''
   batchTab.value = 'services'
   checked.value = []
   batch.value = false
@@ -444,9 +510,11 @@ function open(s: Service, p?:Project) {
 }
 function dialog(name = '') {
   removal.value = undefined
+  removalService.value = undefined
   modal.value = name
   problem.value = ''
   preview.value = undefined
+  optionalEntries.value = []
   path.value = ''
   editing.value = undefined
   groupName.value = ''
@@ -491,7 +559,7 @@ async function saveManual(start: boolean) {
     hidden.value[folder] = collapsed(folder).filter((g) => g !== s.module)
     open(s)
     dialog()
-    if (start) await act('start', [s])
+    if (start) await act('start', [list.value.find(item=>item.dir===s.dir)!])
     else notify(dir ? '配置已保存，下次启动时生效' : '已添加，可点击「启动」运行')
   } catch (e) {
     problem.value = String(e)
@@ -499,44 +567,100 @@ async function saveManual(start: boolean) {
     pending.value = false
   }
 }
+type Candidate = [Service, string]
+const optionalEntries = ref<Candidate[]>([])
+const scanDiff = computed(() => {
+  const found = preview.value
+  if (!found) return ''
+  const old = projects.value.find(p => p.root === found.root)
+  if (!old) return ''
+  const changes: string[] = []
+  for (const s of found.services) {
+    const prior = old.services.find(o => o.dir === s.dir)
+    if (!prior) changes.push('新增 ' + s.name)
+    else if (prior.class !== s.class || prior.name !== s.name || prior.port !== s.port)
+      changes.push('变更 ' + prior.name + ' → ' + s.name + ' · ' + (prior.port ?? '—') + ' → ' + (s.port ?? '—'))
+  }
+  for (const s of old.services) {
+    if (!found.services.some(o => o.dir === s.dir)) changes.push('移除 ' + s.name)
+  }
+  return changes.join('；') || '服务、入口和主端口未变化'
+})
+function toggleEntry(service: Service) {
+  const p = preview.value
+  if (!p || pending.value) return
+  const index = p.services.findIndex(s => s.dir === service.dir)
+  if (index >= 0) p.services.splice(index, 1)
+  else {
+    p.services.push({ ...service, optionalChosen: true })
+    const old = projects.value.find(o => o.root === p.root)
+    if (old) restoreOrder(p, old)
+  }
+  problem.value = ''
+}
+function restoreOrder(found: Project, old: Project) {
+  const positions = new Map(old.services.map((s,i) => [s.dir,i]))
+  found.services.sort((a,b) => (positions.get(a.dir) ?? Infinity) - (positions.get(b.dir) ?? Infinity))
+  found.sorted = true
+}
 async function inspect(p: string) {
   if (pending.value || running.value) return
   dialog('import')
   path.value = p
   pending.value = true
   try {
-    const found = await invoke<Project>('inspect', { path: p })
+    const { optional = [], ...found } = await invoke<Project & { optional?: Candidate[] }>('inspect', { path: p })
     const old = projects.value.find((x) => x.root === found.root)
     if (old) {
+      if (old.excludedDirs?.length) {
+        const excluded = new Set(old.excludedDirs)
+        found.excludedDirs = [...excluded]
+        found.services = found.services.filter(s => {
+          if (!excluded.has(s.dir)) return true
+          optional.push([s, '此前已移除，勾选可恢复'])
+          return false
+        })
+      }
       for (const s of old.services.filter((item) => item.manual)) {
         const index = found.services.findIndex((item) => item.dir === s.dir)
+        const candidate = optional.find(([item]) => item.dir === s.dir)
+        const goSub = s.dir.startsWith('@manual/auto-Go-') && s.dir.slice('@manual/auto-Go-'.length)
         if (index >= 0) found.services[index] = s
+        else if (candidate) candidate[0] = s
+        else if (goSub && s.name === goSub && s.manual?.command === 'go run "./cmd/' + goSub + '"'
+          && !s.manual.ready && !s.manual.mcp && !s.policy)
+          optional.push([s, '上次自动识别，本次未找到可构建的 Go 入口'])
         else found.services.push(s)
+      }
+      for (const [s] of optional) {
+        const prev = old.services.find(t => t.dir === s.dir)
+        const state = states.value[old.root + '|' + s.dir]
+        if (prev?.optionalChosen || (prev && (isBusy(state) || state?.edits || prev.manual && !prev.dir.startsWith('@manual/auto-Go-'))))
+          found.services.push(s)
       }
       if (
         old.services.some(
           (s) =>
-            (states.value[old.root + '|' + s.dir]?.pid || ['waiting','retrying'].includes(states.value[old.root + '|' + s.dir]?.phase)) && !found.services.some((t) => t.dir === s.dir),
+            (isBusy(states.value[old.root + '|' + s.dir]) || states.value[old.root+'|'+s.dir]?.edits) && !found.services.some((t) => t.dir === s.dir),
         )
       )
-        throw Error('请先停止已移除的服务，再重新扫描')
+        throw Error('请先停止服务并解除相关编辑锁，再重新扫描')
       // Keep unresolved members visible so that a rescan never silently drops a dependency.
       found.custom = old.custom
       found.groupOverrides = old.groupOverrides
       found.profileConfig=old.profileConfig
       found.jdk = old.jdk
-      const positions = new Map(old.services.map((s,i) => [s.dir,i]))
-      found.services.sort((a,b) => (positions.get(a.dir) ?? Infinity) - (positions.get(b.dir) ?? Infinity))
-      found.sorted = true
-      for (const s of found.services) {
+      restoreOrder(found, old)
+      for (const s of [...found.services, ...optional.map(([entry]) => entry)]) {
         const prev = old.services.find((t) => t.dir === s.dir)
+        if (prev?.optionalChosen) s.optionalChosen = true
         if(prev?.policy)s.policy=prev.policy
         if (prev?.args !== undefined)
           Object.assign(s, { args: prev.args, profile: prev.profile, heap: prev.heap })
       }
     }
     defaultOrder(found)
-    scanDiff.value=old?[...found.services.map(n=>{const prior=old.services.find(o=>o.dir===n.dir);return !prior?'新增 '+n.name:prior.class!==n.class||prior.name!==n.name||prior.port!==n.port?'变更 '+prior.name+' → '+n.name+' · '+(prior.port??'—')+' → '+(n.port??'—'):''}),...old.services.filter(o=>!found.services.some(n=>o.dir===n.dir)).map(o=>'移除 '+o.name)].filter(Boolean).join('；')||'服务、入口和主端口未变化':''
+    optionalEntries.value = optional
     preview.value = found
   } catch (e) {
     problem.value = String(e)
@@ -544,9 +668,20 @@ async function inspect(p: string) {
     pending.value = false
   }
 }
-function accept() {
-  const p = preview.value!
+async function accept() {
+  const p = preview.value
+  if (!p?.services.length || pending.value) return
   const index = projects.value.findIndex(o => o.root === p.root)
+  const removed = projects.value[index]?.services.filter(s=>!p.services.some(t=>t.dir===s.dir)) || []
+  if (removed.length) {
+    pending.value=true
+    try {
+      const [latest] = await invoke<[Record<string,Status>,Line[]]>('snapshot',{id:'',after:0})
+      if (preview.value !== p) return
+      if (removed.some(s=>isBusy(latest[p.root+'|'+s.dir]) || latest[p.root+'|'+s.dir]?.edits)) throw Error('请先停止服务并解除相关编辑锁，再重新扫描')
+    } catch(e) { problem.value=String(e);return } finally { pending.value=false }
+  }
+  if (p.excludedDirs) p.excludedDirs = p.excludedDirs.filter(dir => !p.services.some(s => s.dir === dir))
   if (index < 0) projects.value.unshift(p)
   else projects.value.splice(index, 1, p)
   switchProject(p.root)
@@ -672,12 +807,14 @@ function toggle(id:string,g: string) {
 }
 const cursor = ref(0)
 let reading = false
+let logGeneration = 0
+function clearLogView(){logGeneration++;logs.value=[]}
 function selectingLogs(){const sel=window.getSelection();return sel&&!sel.isCollapsed&&output.value?.contains(sel.anchorNode)}
 async function poll() {
   if (reading) return
   reading = true
   const id = activeId.value,
-    after = cursor.value
+    generation = logGeneration, after = cursor.value
   try {
     const [status, lines] = await invoke<[Record<string, Status>, Line[]]>('snapshot', {
       id: paused.value || batch.value || selectingLogs() ? '' : id,
@@ -687,6 +824,7 @@ async function poll() {
     states.value = status
     if (id === activeId.value && after === cursor.value && !paused.value && !selectingLogs() && lines.length) {
       cursor.value = lines.at(-1)!.seq
+      if(generation!==logGeneration)return
       const next = logs.value.slice()
       for (const l of lines) {
         if (l.kind === 'progress' && next.at(-1)?.kind === 'progress') next.pop()
@@ -705,6 +843,7 @@ async function bottom() {
   await nextTick()
   if (output.value) output.value.scrollTop = output.value.scrollHeight
 }
+watch([display, max], () => { if (follow.value && !selectingLogs()) bottom() })
 watch(activeId, () => {
   jvm.value=false
   cursor.value = 0
@@ -724,11 +863,12 @@ watch(
 )
 watch(root, () => { groupSearch.value = '' })
 watch([batch,hub,jvm], () => {
-  if (!batch.value && !hub.value) bottom()
+  if (!batch.value && !hub.value && follow.value) bottom()
 })
 async function act(op: string, items: Service[]) {
   if (running.value || !project.value || !items.length) return
   const p = project.value
+  if(op!=='stop' && items.some(s=>state(s).edits || state(s).rebuilding))return notify('选中的服务正在编辑或编译，请完成后再操作')
   const active = items.filter((s) => (op === 'stop' ? live(s) : op === 'start' ? !live(s) : true))
   if (!active.length) return notify(op === 'start' ? '已有进程，已跳过重复启动' : '没有可停止的进程')
   if (op !== 'stop' && op !== 'install') {
@@ -812,6 +952,7 @@ function restore(data:any){
  if(!p.root||!p.name||!Array.isArray(p.services)||!p.services.length||!Array.isArray(p.groups)||p.services.some((s:Service)=>!s.name||!s.dir))throw Error('项目配置无效')
  if(projects.value.some(x=>x.root===p.root)||added.some(x=>x.root===p.root))continue
  delete p.permissions
+ if (!Array.isArray(p.excludedDirs)) delete p.excludedDirs
  if(p.profileConfig)p.profileConfig.env=defaults().env
  for(const s of p.services){delete s.runtime;if(s.manual)s.manual.mcp=false}
  added.push(p)
@@ -829,7 +970,7 @@ function restore(data:any){
  if([450,1000,2000,5000].includes(w.interval))workbench.interval=w.interval
  if([200,500,800,1200].includes(w.visibleLines))workbench.visibleLines=w.visibleLines
  for(const k of ['compact','background'] as const)if(typeof w[k]==='boolean')workbench[k]=w[k]
- stars.value=[...catalog.value.values()].filter(i=>data.portableStars.some((pair:string[])=>pair?.[0]===i.p.name && pair?.[1]===i.s.name)).map(i=>i.id)
+ if(Array.isArray(data.portableStars))stars.value=[...catalog.value.values()].filter(i=>data.portableStars.some((pair:string[])=>pair?.[0]===i.p.name && pair?.[1]===i.s.name)).map(i=>i.id)
  localStorage.stars=JSON.stringify(stars.value);persist();notify('已应用偏好，新增 '+added.length+' 个项目')
  }catch(e){notify(String(e))}
 }
@@ -978,7 +1119,7 @@ onMounted(() => {
             ><small class="end">{{ entries.length }}</small
             ><Icon :n="expanded.includes(p.root) ? 'ChevronDown' : 'ChevronRight'" />
           </button>
-          <button class="more-project" title="更多操作" :aria-label="p.name + ' 更多操作'" aria-haspopup="true" :aria-expanded="projectMenu?.p.root===p.root" @click="showMenu(p,$event)"><Icon n="Ellipsis" /></button>
+          <button class="more-project" title="更多操作" :aria-label="p.name + ' 更多操作'" aria-haspopup="true" :aria-expanded="!projectMenu?.s && projectMenu?.p.root===p.root" @click="showMenu(p,$event)"><Icon n="Ellipsis" /></button>
           </div>
           <template v-if="expanded.includes(p.root)">
             <button v-if="!entries.length" class="clear-filter" @click="filter = ''; search = ''">无匹配服务 · 清除筛选</button>
@@ -989,9 +1130,8 @@ onMounted(() => {
                 />{{ g }}
               </button>
               <template v-if="flat || !collapsed(p.root).includes(g) || search || filter">
+                <div v-for="s in services" :key="s.dir" class="service-row" @contextmenu.prevent="showMenu(p,$event,s)">
                 <button
-                  v-for="s in services"
-                  :key="s.dir"
                   :data-sort="p.root + '|' + g" :data-key="s.dir" @pointerdown="sortService($event, p, g)"
                   class="service"
                   :class="{ sel: !hub && !batch && p.root===root && selected?.dir === s.dir, flat }"
@@ -999,8 +1139,13 @@ onMounted(() => {
                   :title="s.name"
                 >
                   <i class="dot" :class="treePhase(p,s)" :title="labels[treePhase(p,s)]" /><span>{{stars.includes(p.root+'|'+s.dir)?'★ ':''}}{{ s.name }}</span
-                  ><small class="end">{{ s.port || '' }}</small>
+                  ><i v-if="sourceNote(serviceState(p,s))" class="source-flag" :title="sourceNote(serviceState(p,s))">{{serviceState(p,s)?.edits?'锁':serviceState(p,s)?.rebuilding?'编译':serviceState(p,s)?.build_error?'!':'改'}}</i><small class="end">{{ s.port || '' }}</small>
                 </button>
+                <button class="more-service" title="服务操作" :aria-label="s.name+' 服务操作'" aria-haspopup="true"
+                  :aria-expanded="projectMenu?.p.root===p.root && projectMenu?.s?.dir===s.dir" @click="showMenu(p,$event,s)">
+                  <Icon n="Ellipsis" />
+                </button>
+                </div>
               </template>
             </div>
           </template>
@@ -1055,7 +1200,7 @@ onMounted(() => {
             <button
               v-else
               class="end install"
-              :disabled="live(selected) || running"
+              :disabled="live(selected) || running || !!status?.edits"
               :title="live(selected) ? '请先停止当前服务再安装依赖' : selected.kind + ' install'"
               @click="dialog('install')"
             >
@@ -1065,7 +1210,7 @@ onMounted(() => {
               <Icon n="Square" />{{ phase(selected) === 'installing' ? '取消安装' : '停止' }}
             </button>
             <button
-              :disabled="['waiting','building', 'installing'].includes(phase(selected))"
+              :disabled="!!status?.edits || status?.rebuilding || ['waiting','building', 'installing'].includes(phase(selected))"
               :class="{ primary: !live(selected) || selected.dir === '@web' || !!selected.manual }"
               @click="act(live(selected) ? 'restart' : 'start', [selected])"
             >
@@ -1073,14 +1218,21 @@ onMounted(() => {
             </button>
             <button
               v-if="selected.dir !== '@web' && !selected.manual"
-              :disabled="['waiting','building'].includes(phase(selected))"
+              :disabled="!!status?.edits || status?.rebuilding || ['waiting','building'].includes(phase(selected))"
               :class="{ primary: live(selected) }"
               @click="act('build', [selected])"
-              title="先停止当前服务，编译成功后重新启动"
+              title="先编译并核对源码，成功后再切换服务"
             >
-              <Icon n="Hammer" />编译并{{ live(selected) ? '重启' : '启动' }}
+              <Icon n="Hammer" />{{status?.rebuilding?'正在编译':live(selected)?'编译并重启':'编译并启动'}}
             </button>
           </div>
+          <div v-if="sourceNote(status)" class="bar source-note" role="status" :class="{failed:status?.build_error&&!status?.edits}">
+            <Icon :n="status?.edits?'Pencil':status?.build_error?'TriangleAlert':status?.rebuilding?'Hammer':'RefreshCw'"/>
+            <span :title="sourceNote(status)">{{sourceNote(status)}}</span>
+            <button v-if="status?.edits" class="end" @click="dialog('unlock')">解除锁定…</button>
+            <button v-else-if="!status?.rebuilding && phase(selected)!=='waiting' && !selected.manual && selected.dir!=='@web'" class="end" @click="act('build',[selected])">{{status?.build_error?'重新编译':'确认编译并重启'}}</button>
+          </div>
+          <template v-if="!display.compact || jvm">
           <small v-if="status?.startup_ms||status?.last_failure" class="startup-note">上次启动 {{status.startup_ms? (status.startup_ms/1000).toFixed(1)+' 秒':'—'}}　{{status.last_failure?'最近失败 · '+status.last_failure:''}}</small>
           <div class="metrics">
             <div v-for="stat in stats" :key="stat.n">
@@ -1108,13 +1260,15 @@ onMounted(() => {
               <small>{{ k }}</small><code :title="String(v || '—')">{{ v || '—' }}</code>
             </div>
           </div>
+          </template>
           <section v-if="jvm" class="service-jvm">
             <div class="bar"><Icon n="Activity"/><b>JVM 监控</b><small>{{selected.name}}</small></div>
             <JvmMetrics :pid="phase(selected)==='building'?null:status?.pid" :jdk="project.jdk"/>
           </section>
           <section v-else class="console" :class="{ max }">
             <div class="bar">
-              <Icon n="Terminal" /><b>运行日志</b><span>{{ selected.name }}</span>
+              <button v-if="!max" class="compact-log" :title="display.compact?'展开服务详情':'收起服务详情，扩大日志区'" :aria-expanded="!display.compact" @click="display.compact=!display.compact"><Icon :n="display.compact?'ChevronDown':'ChevronUp'"/></button>
+              <b>运行日志</b><span>{{ selected.name }}</span>
               <label class="search end"
                 ><Icon n="Search" /><input v-model="logFilter" placeholder="筛选日志"
               /></label>
@@ -1123,6 +1277,7 @@ onMounted(() => {
               <button class="ai-trigger" title="AI 诊断 · 发送选中内容，未选中时发送当前筛选日志" aria-label="AI 诊断" @mousedown.prevent @click="analyzeVisible"><Icon n="Sparkles"/>AI 诊断</button>
               <button v-if="reports[activeId]" title="查看上次诊断" @click="drawer=reports[activeId]">{{reports[activeId].pending?'分析中…':'结果'}}</button>
               <button title="独立日志窗口" @click="detach"><Icon n="PanelsTopLeft"/></button>
+              <LogDisplay/>
               <button @click="toggleWrap"
                 :aria-pressed="wrap"
                 :class="{ on: wrap }"
@@ -1150,7 +1305,7 @@ onMounted(() => {
               >
                 <Icon n="ArrowDownToLine" />
               </button>
-              <button @click="logs = []" title="清空视图"><Icon n="Trash2" /></button>
+              <button @click="clearLogView" title="清空视图"><Icon n="Trash2" /></button>
               <button @click="max = !max" title="切换全屏日志">
                 <Icon :n="max ? 'Minimize2' : 'Maximize2'" />
               </button>
@@ -1158,12 +1313,9 @@ onMounted(() => {
             <div
               ref="output"
               class="output"
+              :style="logStyle"
               :class="{ nowrap: !wrap }"
-              @wheel="
-                (e) => {
-                  if (e.deltaY < 0) follow = false
-                }
-              "
+              @wheel="e => { if (!zoomWheel(e) && e.deltaY < 0) follow = false }"
             >
               <p v-if="!info.length">
                 {{
@@ -1177,10 +1329,10 @@ onMounted(() => {
                 }}
               </p>
               <div class="line" v-for="l in info" :key="l.seq" :class="l.kind">
-                <time>{{ l.time }}</time><b>{{
-                  { system: 'SYS', err: 'ERR', warn: 'WARN', progress: '进度' }[l.kind] || 'OUT'
-                }}</b
-                ><span>{{ l.text }}</span>
+                <time v-if="display.time">{{ l.time }}</time><b v-if="display.channel">{{
+                  { system: 'SYS', err: 'ERR', info: 'INFO', warn: 'WARN', progress: '进度' }[l.kind] || 'OUT'
+                }}</b>
+                <LogMessage :text="l.text" :wrap="wrap"/>
               </div>
             </div>
           </section>
@@ -1277,7 +1429,7 @@ onMounted(() => {
                     <input type="checkbox" v-model="checked" :value="s.dir" :aria-label="s.name" />
                   </td>
                   <td>
-                    <button class="link" :title="s.name" @click="open(s)">{{ s.name }}</button>
+                    <button class="link" :title="sourceNote(state(s)) || s.name" @click="open(s)">{{ s.name }}{{state(s).edits?' · 编辑锁':state(s).rebuilding?' · 编译中':state(s).build_error?' · 编译失败':state(s).changed?' · 已改动':''}}</button>
                   </td>
                   <td :title="s.module">{{ s.module }}</td>
                   <td>
@@ -1296,7 +1448,7 @@ onMounted(() => {
                       >
                         <Icon :n="live(s) ? 'Square' : 'Play'" /></button
                       ><button
-                        :disabled="['waiting','installing'].includes(phase(s))"
+                        :disabled="!!state(s).edits || state(s).rebuilding || ['waiting','installing','building'].includes(phase(s))"
                         title="重启"
                         @click="act('restart', [s])"
                       >
@@ -1328,9 +1480,16 @@ onMounted(() => {
     <MergedLogs v-if="merged" :history="merged.history" :sources="merged.sources" :title="merged.title" @close="merged=undefined" />
     <div v-if="projectMenu" class="project-menu-layer" @click.self="projectMenu=undefined" @contextmenu.prevent="projectMenu=undefined">
       <div ref="menuBox" class="project-menu" :style="{left:projectMenu.left+'px', top:projectMenu.top+'px'}">
+        <template v-if="projectMenu.s">
+          <button @click="open(projectMenu.s,projectMenu.p); projectMenu=undefined"><Icon n="Terminal" />查看服务</button>
+          <button v-if="projectMenu.p.services.length>1" class="remove-project remove-service" @click="confirmRemoval(projectMenu.p,projectMenu.s)"><Icon n="FolderMinus" />移除此服务…</button>
+          <button v-else class="remove-project" @click="confirmRemoval(projectMenu.p)"><Icon n="FolderMinus" />移除整个项目…</button>
+        </template>
+        <template v-else>
         <button @click="showBatch('services', projectMenu.p)"><Icon n="Boxes" />批量管理</button>
         <button @click="showBatch('groups', projectMenu.p)"><Icon n="Layers" />启动组合</button>
         <button class="remove-project" @click="confirmRemoval(projectMenu.p)"><Icon n="FolderMinus" />从列表移除…</button>
+        </template>
       </div>
     </div>
     <div class="overlay" v-if="modal" @click.self="!pending && dialog()">
@@ -1338,8 +1497,8 @@ onMounted(() => {
         <div class="bar heading">
           <h2>
             {{
-              modal === 'deleteGroup' ? '删除启动组合？' : modal === 'restoreGroups' ? '恢复已移除的 VS Code 组合' :
-              modal === 'remove' ? '从列表移除项目？' : modal === 'manual' ? (manual.dir ? '编辑启动配置' : '添加本地项目') : modal === 'config'
+              modal === 'unlock' ? '解除当前服务的全部编辑锁？' : modal === 'deleteGroup' ? '删除启动组合？' : modal === 'restoreGroups' ? '恢复已移除的 VS Code 组合' :
+              modal === 'remove' ? (removalService ? '移除此服务？' : '从列表移除项目？') : modal === 'manual' ? (manual.dir ? '编辑启动配置' : '添加本地项目') : modal === 'config'
                 ? '启动配置 · ' + config?.name
                 : modal === 'install'
                   ? '安装项目依赖'
@@ -1360,7 +1519,7 @@ onMounted(() => {
           <label>项目 / 服务名称<input v-model="manual.name" name="name" required maxlength="80" placeholder="例如 订单服务" /></label>
           <label>工作目录<div class="bar"><input v-model="path" name="folder" :readonly="!!manual.dir" required placeholder="拖入文件夹，或粘贴完整路径" /><button type="button" v-if="!manual.dir" @click="chooseDirectory(false)" :disabled="pending"><Icon n="Folder" />选择目录</button></div></label>
           <label>启动命令 · {{ shellName }}<input v-model="manual.command" name="command" required spellcheck="false" placeholder="例如 java -jar app.jar 或 npm run dev" /></label>
-          <label>启动成功关键词（选填）<input v-model="manual.ready" name="ready" placeholder="例如 Server ready，留空自动识别常见框架" /></label>
+          <label>启动成功关键词（选填）<input v-model="manual.ready" name="ready" placeholder="例如 Server ready，留空自动识别日志与监听端口" /></label>
           <label class="allow-manual"><input type="checkbox" v-model="manual.mcp" />允许 MCP 调用此服务（还需授权项目）</label>
           <small>相同目录的命令会归入同一项目。请使用可信的前台命令，内容以明文保存，请勿填写密码或令牌。</small>
           <p class="error" v-if="problem">{{ problem }}</p>
@@ -1370,16 +1529,31 @@ onMounted(() => {
             <button v-if="!manual.dir" type="button" class="primary" :disabled="pending || !path.trim() || !manual.name.trim() || !manual.command.trim()" @click="saveManual(true)"><Icon n="Play" />保存并启动</button>
           </div>
         </form>
+        <template v-else-if="modal === 'unlock'">
+          <p>{{selected?.name}} 有 {{status?.edits||0}} 个登记任务。请确认 AI 已停止编辑。解除锁定后仍需单独确认重启。</p>
+          <p v-if="problem" class="error">{{problem}}</p>
+          <div class="bar actions"><button class="end" @click="dialog()">取消</button><button :disabled="pending||!status?.edits" class="primary" @click="unlockEdits">确认解除</button></div>
+        </template>
         <template v-else-if="modal === 'remove' && removal">
+          <template v-if="removalService">
+            <div class="remove-target"><b>{{ removal.name }} / {{ removalService.name }}</b><small>{{ removalService.manual?.command || removalService.class }}</small></div>
+            <p>只移除该服务在 DevPilot 中的启动配置。其他服务、本地文件和已有日志都会保留。</p>
+            <p class="summary" v-if="!removalService.manual || removalService.dir.startsWith('@manual/auto-')">重新扫描时默认跳过此入口。若仍能识别，可在「显示其他可运行入口」中重新勾选。</p>
+            <p class="summary" v-else>如需恢复，请使用「手动添加」重新填写启动命令。</p>
+            <p class="warn" v-if="removalDependencies.length">以下组合或工作区会缺少该服务，需编辑后才能启动。{{removalDependencies.join('、')}}</p>
+            <p v-if="busyServices.length" class="warn">请先停止该服务并解除编辑锁，再移除。</p>
+          </template>
+          <template v-else>
           <div class="remove-target"><b>{{ removal.name }}</b><small>{{ removal.root }}</small></div>
           <small>日志目录　{{removalInfo||'—'}}<br/>MCP　{{prefs?.allowed().includes(removal.root)?'已授权':'未启用或未授权'}}</small>
           <p>只移除 DevPilot 中的项目、启动配置和组合，并撤销该项目的 MCP 授权。</p>
           <p class="summary">本地项目文件和已有日志都会保留。之后可以重新导入项目。</p>
-          <p v-if="busyServices.length" class="warn">请先停止这些服务再移除项目。{{ busyServices.map(s => s.name).join('、') }}</p>
+          <p v-if="busyServices.length" class="warn">请先停止相关服务并解除编辑锁，再移除项目。{{ busyServices.map(s => s.name).join('、') }}</p>
+          </template>
           <p v-if="problem" class="error">{{ problem }}</p>
           <div class="bar actions">
             <button ref="cancelRemove" class="end" :disabled="pending" @click="dialog()">取消</button>
-            <button class="primary confirm-remove" :disabled="!!busyServices.length || running || pending" @click="removeProject">从列表移除</button>
+            <button class="primary confirm-remove" :disabled="!!busyServices.length || running || pending" @click="removeFromList">{{removalService?'移除此服务':'从列表移除'}}</button>
           </div>
         </template>
         <template v-else-if="modal === 'install' && selected && project">
@@ -1392,7 +1566,7 @@ onMounted(() => {
             <button class="end" @click="dialog()">取消</button>
             <button
               class="primary"
-              :disabled="live(selected) || running"
+              :disabled="live(selected) || running || !!status?.edits"
               @click="
                 () => {
                   dialog()
@@ -1412,7 +1586,7 @@ onMounted(() => {
           <template v-if="preview">
             <small>{{ preview.root }}</small><small v-if="scanDiff" class="scan-diff">{{scanDiff}}</small>
             <div class="summary">
-              识别到 {{ preview.services.length }} 个服务、{{ effectiveImports(preview).length }} 个可用的 VS Code
+              已选 {{ preview.services.length }} 个服务、{{ effectiveImports(preview).length }} 个可用的 VS Code
               启动组合
             </div>
             <div class="table">
@@ -1437,6 +1611,17 @@ onMounted(() => {
                 </tbody>
               </table>
             </div>
+            <details v-if="optionalEntries.length" class="optional-entries" :open="!preview.services.length || undefined">
+              <summary>显示其他可运行入口（{{ optionalEntries.length }}）</summary>
+              <div>
+                <label v-for="[s,reason] in optionalEntries" :key="s.dir">
+                  <input type="checkbox" :checked="preview.services.some(item => item.dir === s.dir)"
+                    :disabled="pending" @change="toggleEntry(s)" />
+                  <span>{{ s.name }}<small>{{ s.manual?.command || s.class }}</small></span>
+                  <small>{{ reason }}</small>
+                </label>
+              </div>
+            </details>
             <div v-for="warn in conflicts(preview.services)" class="warn" :key="warn">
               潜在端口冲突　{{ warn }}
             </div>
@@ -1444,8 +1629,9 @@ onMounted(() => {
               >项目 JDK 目录<input v-model="preview.jdk" placeholder="留空使用系统 PATH 中的 java"
             /></label>
             <div class="bar actions">
-              <small>导入不会启动服务。请只运行可信项目。</small
-              ><button class="primary end" @click="accept">确认导入</button>
+              <small v-if="problem" class="error">{{problem}}</small><small v-else-if="!preview.services.length">请至少勾选一个入口。</small>
+              <small v-else>导入不会启动服务。请只运行可信项目。</small>
+              <button class="primary end" :disabled="pending || !preview.services.length" @click="accept">确认导入</button>
             </div>
           </template>
           <template v-else>

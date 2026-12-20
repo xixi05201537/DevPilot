@@ -6,27 +6,22 @@ mod native {
     use super::*;
     use std::{
         mem::{size_of, zeroed},
-        os::windows::{io::AsRawHandle, process::CommandExt},
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::CommandExt,
+        },
         ptr::null,
+        sync::Arc,
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE},
+        Foundation::FILETIME,
         System::{
             JobObjects::*,
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-            Threading::GetProcessTimes,
+            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         },
     };
-    pub struct Tree(HANDLE);
-    // The owning job handle only moves with the corresponding Child.
-    unsafe impl Send for Tree {}
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
+    pub struct Tree(Arc<OwnedHandle>);
     impl Tree {
         pub fn launch(cmd: &mut Command) -> io::Result<(Child, Tree)> {
             unsafe {
@@ -34,7 +29,7 @@ mod native {
                 if job.is_null() {
                     return Err(io::Error::last_os_error());
                 }
-                let tree = Tree(job);
+                let tree = Tree(Arc::new(OwnedHandle::from_raw_handle(job)));
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
                 if SetInformationJobObject(
@@ -56,9 +51,27 @@ mod native {
                 Ok((child, tree))
             }
         }
+        // A sleeping readiness worker must not keep a kill-on-close job alive.
+        pub fn membership(&self) -> impl Fn(u32) -> bool + Send + 'static {
+            let weak = Arc::downgrade(&self.0);
+            move |pid| unsafe {
+                let Some(job) = weak.upgrade() else {
+                    return false;
+                };
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    return false;
+                }
+                let process = OwnedHandle::from_raw_handle(handle);
+                let mut member = 0;
+                IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut member) != 0
+                    && member != 0
+            }
+        }
         pub fn stop(&self, child: &mut Child) -> io::Result<()> {
             unsafe {
-                if TerminateJobObject(self.0, 1) == 0 && child.try_wait()?.is_none() {
+                if TerminateJobObject(self.0.as_raw_handle(), 1) == 0 && child.try_wait()?.is_none()
+                {
                     return Err(io::Error::last_os_error());
                 }
             }
@@ -102,6 +115,10 @@ mod native {
             let child = cmd.process_group(0).spawn()?;
             let id = child.id() as i32;
             Ok((child, Tree(id)))
+        }
+        pub fn membership(&self) -> impl Fn(u32) -> bool + Send + 'static {
+            let group = self.0;
+            move |pid| pid > 0 && unsafe { libc::getpgid(pid as i32) == group }
         }
         pub fn stop(&self, child: &mut Child) -> io::Result<()> {
             unsafe {

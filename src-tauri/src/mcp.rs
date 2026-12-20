@@ -405,7 +405,8 @@ fn permission(projects: &[Project], name: &str, args: &Value) -> Result<bool, St
     let category = match name {
         "read_logs" | "analyze_logs" => "logs",
         "list_directory" => "files",
-        "start_service" | "stop_service" | "restart_service" | "control_group" => "control",
+        "begin_edit" | "end_edit" | "start_service" | "stop_service" | "restart_service"
+        | "control_group" => "control",
         "create_group" | "edit_group" | "delete_group" => "edit",
         _ => "status",
     };

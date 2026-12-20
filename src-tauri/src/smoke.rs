@@ -60,7 +60,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
     let handle = app.handle().clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(170));
+        std::thread::sleep(Duration::from_secs(260));
         done(handle, "TIMEOUT".into());
     });
     Ok(())
@@ -93,14 +93,24 @@ pub fn mini_check(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn probe(app: AppHandle, stage: String) -> Result<(), String> {
-    if stage == "source" {
+    if matches!(
+        stage.as_str(),
+        "broken" | "repair" | "change_again" | "source"
+    ) {
         let file = report()
             .parent()
             .unwrap()
             .join("alpha/src/main/java/DemoApplication.java");
         let code = fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        return fs::write(file, code.replace("STDERR_OK", "SMART_REBUILD_OK"))
-            .map_err(|e| e.to_string());
+        let next = match stage.as_str() {
+            "broken" => format!("{code}\nBROKEN_JAVA\n"),
+            "repair" => code
+                .replace("BROKEN_JAVA", "// repaired")
+                .replace("SMART_REBUILD_OK", "LIVE_REBUILD_OK"),
+            "change_again" => format!("{code}\n// new edit during build\n"),
+            _ => code.replace("STDERR_OK", "SMART_REBUILD_OK"),
+        };
+        return fs::write(file, next).map_err(|e| e.to_string());
     }
     if stage == "detached" {
         let log = app
@@ -211,7 +221,7 @@ fn test_mcp(stage: &str) -> Result<(), Box<dyn std::error::Error>> {
             "",
             200,
         )?;
-        if tools["tools"].as_array().map(Vec::len) != Some(13) {
+        if tools["tools"].as_array().map(Vec::len) != Some(15) {
             return Err("tool discovery failed".into());
         }
         if call("list_directory", json!({"project":root,"path":"../"}))?["isError"] != true {
@@ -266,6 +276,33 @@ fn test_mcp(stage: &str) -> Result<(), Box<dyn std::error::Error>> {
             .contains(&before.to_string())
         {
             return Err("logs missing".into());
+        }
+        let first = call("begin_edit", args.clone())?["structuredContent"]["task"].clone();
+        let second = call("begin_edit", args.clone())?["structuredContent"]["task"].clone();
+        if first == second
+            || call("restart_service", args.clone())?["isError"] != true
+            || call(
+                "control_group",
+                json!({"project":root,"group":"new name","action":"restart"}),
+            )?["isError"]
+                != true
+        {
+            return Err("edit lock bypass".into());
+        }
+        for (n, task) in [(1, first), (0, second)] {
+            let end = call(
+                "end_edit",
+                json!({"project":root,"service":"alpha","task":task}),
+            )?;
+            if end["structuredContent"]["edits"] != n
+                || call("service_status", args.clone())?["structuredContent"]["status"]["pid"]
+                    != before
+            {
+                return Err("unexpected unlock or restart".into());
+            }
+            if n == 1 && call("restart_service", args.clone())?["isError"] != true {
+                return Err("second lock lost".into());
+            }
         }
         let after =
             call("restart_service", args.clone())?["structuredContent"]["status"]["pid"].clone();

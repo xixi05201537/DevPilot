@@ -10,7 +10,11 @@ export const grants=stored<Record<string,Record<string,boolean>>>('projectPermis
 export const plans=stored<any[]>('workspaces',[])
 export const templates=stored<any[]>('starterTemplates',[])
 export const policies=stored<Record<string,{limit:number;calls:number;errors:boolean;block:boolean;auto:boolean}>>('aiPolicies',{})
-export const policyFor=(root:string)=>policies.value[root]??={limit:80,calls:10,errors:false,block:false,auto:false}
+export function policyFor(root:string) {
+ policies.value[root] ??= {limit:80,calls:10,errors:false,block:false,auto:false}
+ // Read back through Vue so edits to a newly created policy trigger persistence.
+ return policies.value[root]
+}
 export const usage=stored<Record<string,number>>('aiUsage',{})
 export const daily=(root:string)=>root+'|'+new Date().toLocaleDateString()
 export const scopeKey=(root:string)=>localStorage.getItem('model:'+root)==='true'?root:''

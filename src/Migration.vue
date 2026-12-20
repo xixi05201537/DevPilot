@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref,computed } from 'vue'
+import { ref,computed,watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { defaults,utility,type BasicProject } from './runtime'
 import { workbench } from './workbench'
@@ -8,13 +8,14 @@ import {stored,plans,templates} from './studio'
 const log=stored<string[]>('syncHistory',[]),baseline=stored<Record<string,string>>('syncRevision',{})
 const accept=ref({theme:true,workbench:true,stars:true}),conflict=ref('')
 function record(name:string){log.value=[new Date().toLocaleString()+' · '+name,...log.value].slice(0,20)}
-function apply(){const d={...preview.value};if(d.portable){if(!accept.value.theme)delete d.theme;if(!accept.value.workbench)delete d.workbench;if(!accept.value.stars)d.portableStars=entries.value.filter(e=>props.stars.includes(e.id)).map(e=>[e.p.name,e.s.name]);baseline.value[directory.value]=preview.value.revision||''}
+function apply(){const d={...preview.value};if(d.portable){if(!accept.value.theme)delete d.theme;if(!accept.value.workbench)delete d.workbench;if(!accept.value.stars)delete d.portableStars;baseline.value[directory.value]=preview.value.revision||''}
  record(d.portable?'拉取偏好':'导入配置');emit('restore',d)}
 const props=defineProps<{projects:BasicProject[];stars:string[]}>()
 const emit=defineEmits<{restore:[data:any]}>()
 const directory=ref(localStorage.getItem('syncPath')||'')
 const busy=ref(false),error=ref(''),message=ref(''),preview=ref<any>(),confirm=ref<{title:string;detail:string}>()
 const entries=computed(()=>props.projects.flatMap(p=>p.services.map(s=>{const id=p.root+'|'+s.dir;return {id,p,s}})))
+watch(directory,()=>{conflict.value=''})
 const clone=<T,>(o:T):T=>JSON.parse(JSON.stringify(o))
 async function perform(fn:()=>Promise<void>){if(busy.value)return;busy.value=true;error.value=message.value='';try{await fn()}catch(e){error.value=String(e)}finally{busy.value=false}}
 

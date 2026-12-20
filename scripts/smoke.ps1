@@ -10,7 +10,7 @@ $env:DP_TEST_ROOT = $base
 $env:npm_config_audit='false'
 $env:npm_config_offline='true'
 $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $base 'profile'
-foreach ($port in 47831,47832,47833,47834) {
+foreach ($port in 47831,47832,47833,47834,47835) {
     $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$port)
     try { $listener.Start() } finally { $listener.Stop() }
 }
@@ -50,12 +50,15 @@ public class DemoApplication {
 "@ | Set-Content -Encoding ascii "$name\src\main\java\DemoApplication.java"
     }
     New-Item -Type Directory web | Out-Null
+    'class DemoUtil { public static void main(String[] args) {} }' | Set-Content -Encoding ascii web/DemoUtil.java
     New-Item -Type Directory 'custom service' | Out-Null
-    'console.log(process.argv[2]);setTimeout(()=>console.log("CUSTOM_READY"),1250);setInterval(()=>{},1000)' | Set-Content -Encoding ascii 'custom service/local server.js'
+    'console.log(process.argv[2]);setTimeout(()=>console.log("CUSTOM_READY"),1250);if(process.argv[2]==="after edit"){setTimeout(()=>console.error("2026/12/20 14:57:02 Misaki Shop starting on :47835"),3500);setTimeout(async()=>(await import("node:net")).createServer(s=>s.end()).listen(47835,"127.0.0.1"),5300)}setInterval(()=>{},1000)' | Set-Content -Encoding ascii 'custom service/local server.js'
     '{"name":"local-web","scripts":{"dev":"node server.js"}}' | Set-Content -Encoding ascii web/package.json
     @'
 console.log('\x1b[2K\x1b[1A\x1b[G[8%] setup')
 console.log('\x1b[2K\x1b[G[51%] building')
+console.log('WARN [main] {"orderId":9223372036854775807,"items":["<b>literal</b>",{}]}')
+console.error('2026/12/20 14:43:05 Misaki Shop starting on :8080')
 console.log('LONG_LINE_'+'x'.repeat(1024))
 require('http').createServer((q,s)=>s.end('ok')).listen(47833,'127.0.0.1',()=>{
   setTimeout(()=>console.log('ERROR  Failed to compile with 2 errors'),1400)
@@ -77,7 +80,7 @@ $webLogs = Get-ChildItem -Path "$base/global-logs" -Recurse -File -Filter '*.log
 if (!($javaLogs | Select-String -SimpleMatch 'DEV_PILOT_OK') -or !($webLogs | Select-String -SimpleMatch 'WEB_READY')) {throw 'Missing log files'}
 if (($webLogs | Select-String -SimpleMatch 'DEV_PILOT_OK') -or ($javaLogs | Select-String -SimpleMatch 'WEB_READY')) {throw 'Wrong log destination'}
 Write-Output 'Global and per-project disk logs verified'
-foreach ($port in 47831,47832,47833,47834) {
+foreach ($port in 47831,47832,47833,47834,47835) {
     $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$port)
     try { $listener.Start(); Write-Output "Released $port" } finally { $listener.Stop() }
 }

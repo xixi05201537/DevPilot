@@ -4,11 +4,19 @@ use std::{env, fs};
 #[test]
 fn language_entries() {
     let root = env::temp_dir().join(format!("dp-scan-extra-{}", std::process::id()));
-    for dir in ["cmd/api", "src", "public"] {
+    for dir in ["cmd/api", "cmd/maintenance", "src", "public"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
     for (file, text) in [
         ("go.mod", "module example"),
+        (
+            "cmd/maintenance/one.go",
+            "//go:build ignore\n\npackage main\nfunc main() {}",
+        ),
+        (
+            "cmd/maintenance/two.go",
+            "// +build ignore\n\npackage main\nfunc main() {}",
+        ),
         ("cmd/api/main.go", "package main\nfunc main() {}"),
         ("main.py", "app = FastAPI()"),
         ("public/index.php", "<?php"),
@@ -27,6 +35,7 @@ fn language_entries() {
         .iter()
         .map(|s| s.manual.as_ref().unwrap().command.as_str())
         .collect::<Vec<_>>();
+    assert!(!cmds.iter().any(|s| s.contains("maintenance")));
     for part in [
         "go run \"./cmd/api\"",
         "uvicorn main:app",
@@ -36,6 +45,58 @@ fn language_entries() {
     ] {
         assert!(cmds.iter().any(|s| s.contains(part)), "missing {part}");
     }
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn java_candidates() {
+    let root = env::temp_dir().join(format!("dp-java-candidates-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        "<modules><module>web</module><module>common</module><module>cli</module></modules>",
+    )
+    .unwrap();
+    for name in ["web", "common", "cli"] {
+        fs::create_dir_all(root.join(name).join("src/main/java")).unwrap();
+        fs::write(
+            root.join(name).join("pom.xml"),
+            if name == "cli" {
+                "<mainClass>org.test.CliDemo</mainClass>"
+            } else {
+                "<project/>"
+            },
+        )
+        .unwrap();
+    }
+    for (module, name, annotation) in [
+        ("web", "App", "@SpringBootApplication"),
+        ("web", "ExtraTest", ""),
+        ("common", "EscapeUtil", ""),
+        ("cli", "CliDemo", ""),
+    ] {
+        fs::write(root.join(module).join(format!("src/main/java/{name}.java")), format!("package org.test; {annotation} class {name} {{ public static void main(String... args) {{}} }}")).unwrap();
+    }
+    fs::write(root.join("web/src/main/java/Fake.java"), r#"/* public static void main(String[] args) {} */ class Fake { String s="public static void main(String[] args)"; public static void main(int x){} }"#).unwrap();
+    let p = scan::scan(root.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(p.services.len(), 2);
+    assert!(p
+        .services
+        .iter()
+        .any(|s| s.class == "org.test.App" && s.dir == "web"));
+    assert!(p.services.iter().any(|s| s.class == "org.test.CliDemo"));
+    assert_eq!(p.optional.len(), 2);
+    assert!(p
+        .optional
+        .iter()
+        .any(|(s, _)| s.class == "org.test.EscapeUtil"));
+    assert!(p
+        .optional
+        .iter()
+        .any(|(s, _)| s.dir == "web#main=org.test.ExtraTest"
+            && s.module_dir.as_deref() == Some("web")));
+    let only = scan::scan(root.join("common").to_string_lossy().into_owned()).unwrap();
+    assert!(only.services.is_empty());
+    assert_eq!(only.optional.len(), 1);
     fs::remove_dir_all(root).unwrap();
 }
 #[test]

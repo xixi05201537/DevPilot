@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted, nextTick,watch } from 'vue'
+import LogDisplay from './LogDisplay.vue'
+import LogMessage from './LogMessage'
+import { display, logStyle, zoomWheel, escapePattern } from './logDisplay'
 import { invoke } from '@tauri-apps/api/core'
 import {diagnose,readLogSelection} from './logDiagnosis'
 import { workbench } from './workbench'
@@ -7,7 +10,7 @@ import {studio,stored} from './studio'
 import type { Source } from './groups'
 const props = defineProps<{ sources:Source[]; title:string;standalone?:boolean;history?:boolean }>()
 const emit = defineEmits<{close:[]}>()
-type Line = { seq:number; time:string; kind:string; text:string }
+type Line = { seq:number; time:string; kind:string; text:string; archive_key?:string }
 const colors=['#7ddac3','#9ac4ff','#f7bf7a','#c7a2ff','#ffacb1','#a8dd90']
 const names = new Map(props.sources.map((s,i)=>[s.id,{...s,color:colors[i%colors.length]}]))
 const lines = ref<[string,Line][]>([])
@@ -17,11 +20,18 @@ const output=ref<HTMLElement>()
 const regex=ref(false), matchIndex=ref(-1)
 const pattern=computed(()=>{
   if(!keyword.value)return null
-  try{return new RegExp(regex.value?keyword.value:keyword.value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi')}catch{return null}
+  try{return new RegExp(regex.value?keyword.value:escapePattern(keyword.value),'gi')}catch{return null}
 })
 const historyMode=ref(!!props.history),day=ref(new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10)),archiveKey=ref(''),context=ref(3),archived=ref<[string,Line][]>([])
 const muted=ref<string[]>([]),bookmarks=stored<[string,Line][]>('logPins',[]),pinned=ref(false),status=ref(''),reading=ref(false)
-const sameLine=(id:string,l:Line)=>bookmarks.value.findIndex(([key,row])=>key===id&&row.time===l.time&&row.seq===l.seq)
+const sameLine=(id:string,l:Line)=>bookmarks.value.findIndex(([key,row])=>key===id && (l.archive_key ? row.archive_key===l.archive_key : !row.archive_key && row.time===l.time && row.seq===l.seq))
+let queryId=0
+watch([day, archiveKey, context],()=>{
+ queryId++
+ reading.value=false
+ archived.value=[]
+ status.value=''
+})
 async function togglePin([id,line]:[string,Line]){
  const n=sameLine(id,line)
  if(n>=0){bookmarks.value.splice(n,1);return}
@@ -44,10 +54,16 @@ function analyze(){
  }catch(e){status.value=String(e)}
 }
 function mute(){const id=active.value;if(!id)return;muted.value=muted.value.includes(id)?muted.value.filter(k=>k!==id):[...muted.value,id]}
-async function readHistory(){reading.value=true;status.value='';try{
+async function readHistory(){
+ const request=++queryId
+ reading.value=true;status.value='';archived.value=[]
+ try{
  const ids=[...names.keys()].map(id=>{const n=id.lastIndexOf('|');const root=id.slice(0,n),dir=id.slice(n+1);const p=JSON.parse(localStorage.projects||'[]').find((p:any)=>p.root===root);return [root,dir,p?.services.find((s:any)=>s.dir===dir)?.name||'']})
- archived.value=await invoke('history',{ids,day:day.value,keyword:archiveKey.value,context:context.value??0});await bottom()
- }catch(e){status.value=String(e)}finally{reading.value=false}}
+ const rows=await invoke<[string,Line][]>('history',{ids,day:day.value,keyword:archiveKey.value,context:Math.min(10,Math.max(0, Math.trunc(Number(context.value)||0)))})
+ if(request!==queryId)return
+ archived.value=rows
+ await bottom()
+ }catch(e){if(request===queryId)status.value=String(e)}finally{if(request===queryId)reading.value=false}}
 async function exportRows(safe:boolean){try{const text=shown.value.map(([id,l])=>l.time+' '+names.get(id)?.title+' ['+l.kind+'] '+l.text).join('\n');if(safe){await navigator.clipboard.writeText(await studio('safe',{text}));status.value='已复制最近 80 行脱敏摘要'}else{const root=await invoke('choose_folder');if(root)status.value=await studio('export',{root,text})}}catch(e){status.value=String(e)}}
 const shown=computed(()=>{
   const test=pattern.value
@@ -58,35 +74,33 @@ const shown=computed(()=>{
     return test.test(l.text)||(!regex.value&&names.get(id)?.title.toLowerCase().includes(keyword.value.toLowerCase()))
   })
 })
-function chunks(text:string){
- const test=pattern.value
- if(!test)return [text]
- test.lastIndex=0
- const result:string[]=[];let offset=0
- for(const m of text.matchAll(test)){
-  if(!m[0])continue
-  result.push(text.slice(offset,m.index),m[0]);offset=m.index!+m[0].length
-  if(result.length>=300)break
- }
- result.push(text.slice(offset));return result
-}
-watch([keyword,regex,active,errors],()=>matchIndex.value=-1)
+watch(display, bottom)
+watch([keyword,regex,active,errors,pinned,historyMode,archived],()=>matchIndex.value=-1)
 async function jump(step:number){
  const n=shown.value.length;if(!n)return
  follow.value=false;matchIndex.value=matchIndex.value<0?(step>0?0:n-1):(matchIndex.value+step+n)%n
  await nextTick();output.value?.querySelector('.found')?.scrollIntoView({block:'center'})
 }
+function selecting(){const s=window.getSelection();return !!s && !s.isCollapsed && output.value?.contains(s.anchorNode)}
 let after=0, timer=0, alive=true
 async function bottom() {
   await nextTick()
-  if (follow.value && output.value) output.value.scrollTop=output.value.scrollHeight
+  if (follow.value && output.value && !selecting()) output.value.scrollTop=output.value.scrollHeight
+}
+let clearing=0
+function clearView(){
+ matchIndex.value=-1
+ if(historyMode.value){queryId++;reading.value=false;archived.value=[]}
+ else{clearing++;lines.value=[]}
 }
 async function poll() {
+  const version=clearing
   try {
-    if (paused.value || (document.hidden && workbench.background)) return
+    if (paused.value || selecting() || (document.hidden && workbench.background)) return
     const fresh=await invoke<[string,Line][]>('merged_logs',{ids:[...names.keys()],after})
     issue.value=''
-    if (!alive || paused.value || !fresh.length) return
+    if (!alive || paused.value || selecting() || !fresh.length) return
+    if(version!==clearing){after=fresh.at(-1)![1].seq;return}
     const next=lines.value.slice()
     for(const pair of fresh) {
       const [id,line]=pair
@@ -124,16 +138,18 @@ onUnmounted(()=>{alive=false;clearTimeout(timer)})
         <button title="正则表达式" :class="{on:regex}" @click="regex=!regex">.*</button><small>{{keyword&&!pattern?'正则无效':(matchIndex+1)+' / '+shown.length}}</small>
         <button title="上一条" @click="jump(-1)"><Icon n="ChevronUp"/></button><button title="下一条" @click="jump(1)"><Icon n="ChevronDown"/></button>
         <button class="end" :class="{on:errors}" @click="errors=!errors;bottom()">仅错误</button>
+        <LogDisplay/>
         <button :class="{on:wrap}" @click="wrap=!wrap;bottom()" title="自动换行"><Icon n="WrapText"/></button>
         <button :class="{on:paused}" @click="paused=!paused" title="暂停或继续"><Icon :n="paused?'Play':'Pause'"/>{{paused?'继续':'暂停'}}</button>
         <button :class="{on:follow}" @click="follow=true;bottom()" title="跟随末尾"><Icon n="ArrowDownToLine"/></button>
-        <button v-if="!pinned" title="清空视图" @click="historyMode ? archived=[] : lines=[]"><Icon n="Trash2"/></button>
+        <button v-if="!pinned" title="清空视图" @click="clearView"><Icon n="Trash2"/></button>
       </div>
-      <div class="output" ref="output" :class="{nowrap:!wrap}" @wheel="e=>{if(e.deltaY<0)follow=false}">
-        <p v-if="issue || !shown.length">{{issue || (paused?'已暂停显示':historyMode||pinned||lines.length?'没有匹配的日志':'等待服务输出…')}}</p>
-        <div class="line" :data-service="id" v-for="([id,l],idx) in shown" :key="l.seq" :class="[l.kind,{found:idx===matchIndex}]">
-          <time class="pin-time" title="点击添加或删除书签" @click="togglePin([id,l])">{{sameLine(id,l)>=0?'★':'☆'}} {{l.time}}</time><strong :title="names.get(id)?.title+' · '+id" :style="{color:names.get(id)?.color}">{{names.get(id)?.title}}</strong>
-          <b>{{l.kind==='system'?'SYS':l.kind==='progress'?'进度':l.kind.toUpperCase()}}</b><span><template v-for="(part,i) in chunks(l.text)" :key="i"><mark v-if="i%2">{{part}}</mark><template v-else>{{part}}</template></template></span>
+      <div class="output" ref="output" :style="logStyle" :class="{nowrap:!wrap}" @wheel="e=>{if(!zoomWheel(e)&&e.deltaY<0)follow=false}">
+        <p v-if="issue || !shown.length">{{issue || (reading&&historyMode&&!pinned?'正在读取历史日志…':paused?'已暂停显示':historyMode||pinned||lines.length?'没有匹配的日志':'等待服务输出…')}}</p>
+        <div class="line" :data-service="id" v-for="([id,l],idx) in shown" :key="id+'|'+(l.archive_key||l.seq)+'|'+l.time" :class="[l.kind,{found:idx===matchIndex}]">
+          <time class="pin-time" :title="l.time+' · 点击添加或删除书签'" @click="togglePin([id,l])">{{sameLine(id,l)>=0?'★':'☆'}}{{display.time?' '+l.time:''}}</time><strong v-if="sources.length>1" :title="names.get(id)?.title+' · '+id" :style="{color:names.get(id)?.color}">{{names.get(id)?.title}}</strong>
+          <b v-if="display.channel">{{l.kind==='system'?'SYS':l.kind==='progress'?'进度':l.kind.toUpperCase()}}</b>
+          <LogMessage :text="l.text" :wrap="wrap" :pattern="pattern || undefined"/>
         </div>
       </div>
     </section>
@@ -144,8 +160,6 @@ onUnmounted(()=>{alive=false;clearTimeout(timer)})
 .merged { width:96vw; height:92vh; box-shadow:0 18px 64px #00102855; }
 .merged .merged-tools { border-top:1px solid #35465b; padding-bottom:5px; gap:8px; }
 .merged .merged-tools select { max-width:29%; background:#142033; color:#dfe9f5; border:1px solid #40536b; padding:6px; font-size:13px; }
-.merged .line { grid-template-columns:122px minmax(130px,18vw) 45px minmax(0,1fr); gap:10px; }
-.merged .output.nowrap .line {grid-template-columns:102px 18vw 45px max-content;}
 .merged .line strong { font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .merged .line b { margin:0; }
 .merged .found {background:#294962;}

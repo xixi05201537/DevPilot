@@ -151,11 +151,72 @@ pub fn category<'a>(source: &'a str, line: &str, redraw: bool) -> &'a str {
     {
         return "err";
     }
+    if source == "err" {
+        return stderr_level(text);
+    }
     source
+}
+
+// Go's standard log package writes all levels to stderr. Keep unfamiliar
+// stderr (including compiler diagnostics and panic frames) visible as errors.
+pub fn stderr_level(text: &str) -> &'static str {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static GO_LOG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s+").unwrap());
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:err|error|fatal|panic|failed|failure|exception|denied|refused|timeout|cannot|unable to|address already in use|no such file|not found|invalid)\b|错误|失败|异常|超时").unwrap()
+    });
+    static WARNING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^\[?warn(?:ing)?\b|警告").unwrap());
+    static INFO: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^\[?(?:info|debug|trace|notice)\b").unwrap());
+    let line = text.trim_start();
+    let prefix = GO_LOG.find(line);
+    let msg = prefix.map_or(line, |p| &line[p.end()..]);
+    if WARNING.is_match(msg) {
+        "warn"
+    } else if ERROR.is_match(msg) {
+        "err"
+    } else if prefix.is_some() || INFO.is_match(msg) {
+        "info"
+    } else {
+        "err"
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn go_standard_log_is_not_an_error_stream() {
+        for msg in [
+            "Database initialized successfully (journal_mode=wal, busy_timeout=5000ms)",
+            "Using local file storage",
+            "Passkey using local development origin (set BASE_URL for production)",
+            "Misaki Shop starting on :8080",
+        ] {
+            assert_eq!(
+                category("err", &format!("2026/12/20 14:43:05 {msg}"), false),
+                "info"
+            );
+        }
+        for msg in [
+            "Server failed: listen tcp :8080: bind: address already in use",
+            "panic: runtime error",
+            "connection refused",
+            "初始化失败",
+        ] {
+            assert_eq!(
+                category("err", &format!("2026/12/20 14:43:05 {msg}"), false),
+                "err"
+            );
+        }
+        assert_eq!(
+            category("err", "2026/12/20 14:43:05.123456 [WARN] fallback", false),
+            "warn"
+        );
+        assert_eq!(category("err", "main.go:3: undefined: test", false), "err");
+    }
     #[test]
     fn terminal_codes() {
         let data="\x1b[2K\x1b[1A\x1b[2K\x1b[G[51%] building (266/2065 modules)\r\n\x1b[?25l\x1b[31m ERROR \x1b[0m找不到模块\x1b[?25h\n\x1b]8;;https://example.org\x1b\\跳转\x1b]8;;\x07\rend";

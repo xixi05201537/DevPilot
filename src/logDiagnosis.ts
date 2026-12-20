@@ -18,7 +18,7 @@ export function readLogSelection(output:HTMLElement) {
  const lines=[]
  for(const span of output.querySelectorAll<HTMLElement>('.line > span')){
    if(range && !range.intersectsNode(span))continue
-   let text=span.textContent||''
+   let text=span.dataset.raw ?? span.textContent ?? ''
    if(range){
      const part=document.createRange()
      part.selectNodeContents(span)
