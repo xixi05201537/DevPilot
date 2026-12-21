@@ -554,6 +554,9 @@ pub fn scan(path: String) -> Result<Project, String> {
     .replace("\\\\", "\\");
     let jdk = if !home.is_empty() && Path::new(&home).is_dir() {
         home
+    } else if cfg!(target_os = "macos") {
+        // Keep auto mode dynamic across SDKMAN switches and Finder launches.
+        String::new()
     } else {
         std::env::var("JAVA_HOME").unwrap_or_default()
     };

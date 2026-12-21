@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
 import {utility,type BasicProject,type Stats} from './runtime'
-import {labels} from './status'
+import {formatCpu,labels} from './status'
 const props=defineProps<{states:Record<string,Stats>;projects:BasicProject[];tab:string;stars:string[];recent:string[];trend:number[][]}>()
 const emit=defineEmits<{close:[];tabChange:[id:string];open:[id:string];star:[id:string]}>()
 const tabs={overview:'资源总览',favorites:'收藏与最近',ports:'端口中心'}
@@ -41,9 +41,9 @@ const points=(index:number)=>{const values=props.trend.map(t=>t[index]);const ma
     <p class="error" v-if="error">{{error}}</p><small v-if="message" class="summary">{{message}}</small>
     <div v-if="confirm" class="confirmation"><b>{{confirm.title}}</b><p>{{confirm.detail}}</p><div class="bar"><button class="end" @click="confirm=undefined">取消</button><button class="primary confirm-remove" @click="execute">确认操作</button></div></div>
     <template v-else-if="tab==='overview'">
-      <div class="stats-row"><div><small>托管进程</small><strong>{{live.length}}</strong></div><div><small>CPU 合计</small><strong>{{sum('cpu').toFixed(1)}}%</strong></div><div><small>内存合计</small><strong>{{sum('memory')}} MB</strong></div></div>
+      <div class="stats-row"><div><small>托管进程</small><strong>{{live.length}}</strong></div><div><small>CPU 合计</small><strong>{{formatCpu(sum('cpu'))}}</strong></div><div><small>内存合计</small><strong>{{sum('memory')}} MB</strong></div></div>
       <div class="history-panel"><small>最近 60 次采样　<span class="cpu-color">● CPU</span>　<span class="ram-color">● 内存</span>　分别按峰值缩放</small><svg viewBox="0 0 500 80" preserveAspectRatio="none"><polyline v-for="n in [0,1]" :key="n" :points="points(n)" fill="none" stroke-width="2" :stroke="n?'#829bf4':'#16b392'"/></svg></div>
-      <button v-for="e in live" :key="e.id" class="hub-line" @click="emit('open',e.id)"><i class="dot" :class="e.state.phase"/><b>{{e.p.name}} / {{e.s.name}}</b><small class="end">{{e.state.health}}　{{e.state.cpu??'—'}} %　{{e.state.memory??'—'}} MB</small></button>
+      <button v-for="e in live" :key="e.id" class="hub-line" @click="emit('open',e.id)"><i class="dot" :class="e.state.phase"/><b>{{e.p.name}} / {{e.s.name}}</b><small class="end">{{e.state.health}}　{{formatCpu(e.state.cpu)}}　{{e.state.memory??'—'}} MB</small></button>
       <small v-if="!live.length">启动服务后可查看进程用量和趋势。</small>
     </template>
     <template v-else-if="tab==='favorites'">

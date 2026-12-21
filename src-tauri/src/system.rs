@@ -84,7 +84,7 @@ fn path(v: &str) -> Result<PathBuf, String> {
     }
     Ok(dir)
 }
-fn run(op: &str, a: Value) -> Result<Value, String> {
+fn run(op: &str, a: Value, manager: &crate::Shared) -> Result<Value, String> {
     let root = a["root"].as_str().unwrap_or("");
     let pid = u32::try_from(a["pid"].as_u64().unwrap_or(0)).unwrap_or(0);
     match op {
@@ -261,13 +261,22 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
         }
         "jvm" if pid > 4 => crate::jvm::sample(root, pid, a["limits"] == true),
         "jvm_threads" if pid > 4 => crate::jvm::inspect(root, pid),
+        "metrics_auth_status" | "metrics_auth_save" | "metrics_auth_clear" => {
+            let dir = a["dir"].as_str().ok_or("请选择 Java 服务")?;
+            crate::metrics::auth(root, dir, op, &a)
+        }
         "java_metrics" if pid > 4 => {
             let port = a["port"]
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())
                 .filter(|&n| n > 0)
                 .ok_or("请设置监控端口")?;
-            crate::metrics::read(pid, port)
+            let (root, dir) = manager
+                .lock()
+                .unwrap()
+                .metrics_service(pid)
+                .ok_or("请等待当前 Java 服务启动后再读取指标")?;
+            crate::metrics::read(pid, port, &root, &dir)
         }
         "save" | "load" | "peek" => {
             let target = path(root)?.join(if a["portable"] == true {
@@ -353,13 +362,15 @@ fn run(op: &str, a: Value) -> Result<Value, String> {
 #[tauri::command]
 pub async fn utility(
     window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::Shared>,
     op: String,
     args: Value,
 ) -> Result<Value, String> {
     if window.label() != "main" {
         return Err("仅主窗口可操作".into());
     }
-    tauri::async_runtime::spawn_blocking(move || run(&op, args))
+    let manager = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || run(&op, args, &manager))
         .await
         .map_err(|e| e.to_string())?
 }

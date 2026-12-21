@@ -1,20 +1,36 @@
 <script setup lang="ts">
-import {ref} from 'vue'
+import {ref, watch} from 'vue'
 import {invoke} from '@tauri-apps/api/core'
 const shortcut=defineModel<string>({required:true})
 const recording=ref(false),pending=ref(false),error=ref(''),message=ref('')
 const candidate=ref('')
 const mac=navigator.platform.includes('Mac')
-function start(){
+function start(event: MouseEvent){
+  // WKWebView can leave keyboard focus on the page after a button click.
+  const button = event.currentTarget as HTMLButtonElement
+  button.focus({preventScroll:true})
   error.value=message.value=candidate.value=''
   recording.value=true
 }
+function cancel(){
+  recording.value=false
+  error.value=''
+}
+watch(recording, (active, _, cleanup) => {
+  if(!active)return
+  window.addEventListener('keydown',capture,true)
+  window.addEventListener('blur',cancel)
+  cleanup(() => {
+    window.removeEventListener('keydown',capture,true)
+    window.removeEventListener('blur',cancel)
+  })
+}, {flush:'sync'})
 function capture(e:KeyboardEvent){
   if(!recording.value)return
-  if(e.key==='Tab'){recording.value=false;return}
+  if(e.key==='Tab'){cancel();return}
   e.stopPropagation();e.preventDefault()
   if(e.repeat)return
-  if(e.key==='Escape'){recording.value=false;error.value='';return}
+  if(e.key==='Escape'){cancel();return}
   if(['Control','Shift','Alt','Meta'].includes(e.key))return
   const mods=[e.ctrlKey?'Ctrl':'', e.altKey?(mac?'Option':'Alt'):'',e.shiftKey?'Shift':'',e.metaKey?(mac?'Cmd':'Super'):''].filter(Boolean)
   if(!mods.length||! /^(Key[A-Z]|Digit\d|Space|F(?:[1-9]|1\d|2[0-4])|Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Enter|Backspace|Delete|Insert|Backquote|Minus|Equal|Comma|Period|Slash|Backslash|BracketLeft|BracketRight|Semicolon|Quote)$/.test(e.code)){
@@ -40,7 +56,7 @@ async function save(keys:string){
    <kbd>{{shortcut||'未注册'}}</kbd>
   </div>
   <div class="bar">
-   <button class="record-key" :class="{recording}" :disabled="pending" @click="start" @keydown="capture" @blur="recording=false">{{recording?'请按下组合键，Esc 取消':candidate.replace('Super','Win')||'录入快捷键'}}</button>
+   <button class="record-key" :class="{recording}" :disabled="pending" @click="start" @blur="recording && cancel()">{{recording?'请按下组合键，Esc 取消':candidate.replace('Super','Win')||'录入快捷键'}}</button>
    <button v-if="candidate" class="primary" :disabled="pending" @click="save(candidate)">保存快捷键</button>
    <button class="end" :disabled="pending" @click="save('')">恢复默认</button>
   </div>

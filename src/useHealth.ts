@@ -59,7 +59,7 @@ export function useHealth(
     try {
       const metrics = await utility<JvmSample>('jvm', {
         pid: e.pid,
-        root: item.p.jdk,
+        root: states.value[id]?.jdk || item.p.jdk,
         limits: !e.time || (!e.metrics?.maxHeap && manual),
       })
       if (!same(id, e)) return
@@ -89,7 +89,7 @@ export function useHealth(
     try {
       const r = await utility<NonNullable<Health['inspection']>>('jvm_threads', {
         pid: e.pid,
-        root: catalog.value.get(id)?.p.jdk,
+        root: states.value[id]?.jdk || catalog.value.get(id)?.p.jdk,
       })
       if (same(id, e)) {
         e.inspection = { ...r, time: Date.now() }
@@ -112,7 +112,7 @@ export function useHealth(
       active.add(id)
       const s = item.s,
         limits = { ...defaults, ...s.policy?.alerts }
-      const signature = JSON.stringify([item.p.jdk, limits])
+      const signature = JSON.stringify([st.jdk || item.p.jdk, limits])
       if (
         entries[id]?.pid !== st.pid ||
         entries[id]?.started !== st.started ||

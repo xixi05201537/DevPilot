@@ -1,3 +1,9 @@
+const cpuNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1, useGrouping: false })
+
+export function formatCpu(value: number | null | undefined, unit = '%') {
+  return value != null && Number.isFinite(value) ? cpuNumber.format(value) + unit : '—'
+}
+
 export const labels: Record<string, string> = {
   retrying:'等待重启',
   waiting: '等待依赖',

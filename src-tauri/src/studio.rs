@@ -17,7 +17,7 @@ fn vault(root: &str, profile: &str, key: &str) -> Result<keyring::Entry, String>
     )
     .map_err(|_| "无法打开系统凭据库".into())
 }
-fn resolve(
+pub(crate) fn resolve(
     root: &str,
     profile: &str,
     env: &HashMap<String, String>,
@@ -84,6 +84,11 @@ fn tools(root: &Path) -> Value {
         ("node", "NODE_HOME", "node", &node),
         ("maven", "MAVEN_HOME", "mvn", &String::new()),
     ] {
+        #[cfg(target_os = "macos")]
+        if name == "jdk" {
+            paths.insert(name, crate::mac_jdk::candidates("", None));
+            continue;
+        }
         let mut candidates = vec![];
         if let Some(v) = std::env::var_os(var) {
             candidates.push(PathBuf::from(v))
@@ -114,13 +119,13 @@ fn tools(root: &Path) -> Value {
                 "C:/Program Files/Eclipse Adoptium",
                 "/Library/Java/JavaVirtualMachines",
             ] {
-                candidates.extend(fs::read_dir(p).into_iter().flatten().flatten().map(|e| {
-                    if cfg!(target_os = "macos") {
-                        e.path().join("Contents/Home")
-                    } else {
-                        e.path()
-                    }
-                }));
+                candidates.extend(
+                    fs::read_dir(p)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path()),
+                );
             }
         }
         let flat = cfg!(windows) && name == "node";

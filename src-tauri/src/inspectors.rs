@@ -26,6 +26,13 @@ pub fn check(spec: &Spec, paths: &[String]) -> Value {
     if !root.is_dir() {
         issues.push("项目目录不存在".to_string());
     }
+    #[cfg(target_os = "macos")]
+    if spec.uses_jdk()
+        && crate::mac_jdk::candidates(&spec.jdk, rt.env.get("JAVA_HOME").map(String::as_str))
+            .is_empty()
+    {
+        issues.push("未找到可用 JDK，请在「运行环境」检查 JDK 目录".into());
+    }
     if s.dir == "@web" {
         if !executable(&rt.node, "node") {
             issues.push("找不到 Node.js".into())
@@ -54,12 +61,14 @@ pub fn check(spec: &Spec, paths: &[String]) -> Value {
             if matches!(
                 tool,
                 "go" | "python" | "python3" | "php" | "cargo" | "node" | "java"
-            ) && !executable("", tool)
+            ) && !(cfg!(target_os = "macos") && tool == "java")
+                && !executable("", tool)
             {
                 issues.push(format!("PATH 未找到 {tool}"))
             }
         }
     } else {
+        #[cfg(not(target_os = "macos"))]
         if !executable(&spec.jdk, "java") {
             issues.push("找不到 Java 运行环境".into())
         }

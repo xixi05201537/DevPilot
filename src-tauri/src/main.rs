@@ -8,6 +8,8 @@ mod jvm;
 mod metrics;
 mod live_java;
 mod local_listener;
+#[cfg(target_os = "macos")]
+mod mac_jdk;
 mod manager;
 mod maven;
 mod mcp;

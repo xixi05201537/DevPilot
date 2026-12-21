@@ -473,6 +473,8 @@ pub fn diagnose(msg: &str) -> Option<&'static str> {
                 "invalid source release",
                 "jdk 目录",
                 "java 安装目录",
+                "unable to locate a java runtime",
+                "未找到可用 jdk",
             ],
             "JDK 版本或路径异常。检查项目的 Java 版本和编译目标。",
         ),

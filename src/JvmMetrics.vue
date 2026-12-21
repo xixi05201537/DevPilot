@@ -10,7 +10,7 @@ const props = defineProps<{
   logs: { text: string; seq: number }[]
   start: number
 }>()
-const emit = defineEmits(['refresh', 'inspect'])
+const emit = defineEmits(['refresh', 'inspect', 'configureAuth'])
 const metrics = computed(() => props.state?.metrics)
 const inspection = computed(() => props.state?.inspection)
 const time = (ms: number) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
@@ -253,7 +253,12 @@ const fields = computed(() => {
     </template>
     <template v-else>
       <p v-if="!port">请在「服务策略」设置监控端口。</p>
-      <p v-else-if="error">/actuator/prometheus · {{ error }}</p>
+      <p v-else-if="error">
+        /actuator/prometheus · {{ error }}
+        <button v-if="/^HTTP (401|403)\b/.test(error)" @click="emit('configureAuth')">
+          配置指标认证
+        </button>
+      </p>
       <p v-else-if="!current">正在读取本机指标…</p>
       <template v-if="tab === '接口' && current">
         <div class="bar">

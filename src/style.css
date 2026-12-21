@@ -975,6 +975,31 @@ aside .caption .open-plans{width:auto;padding:0 4px;font-size:12px}
 .studio-block>summary{font-weight:600;cursor:pointer;color:var(--accent-text)}.studio-block>.bar{margin-top:9px;flex-wrap:wrap}.studio-block button:not(.primary){background:var(--surface);border:1px solid var(--line)}.studio-block .bar input:not([type=checkbox]){width:auto;flex:1;margin:0}.studio-block p{line-height:1.5}.studio-block input[type=checkbox]{width:15px;margin:0}.studio-block label{display:flex;align-items:center;gap:5px}.studio-block small{display:block;margin-top:6px;line-height:1.6}
 .console .ai-trigger{gap:5px;color:#87f2d2;background:#20443f;padding:0 10px;min-height:30px}
 @media(max-width:1150px){.console:not(.merged)>.bar>span{display:none}.console:not(.merged)>.bar>button{padding-inline:6px}}
-.service-jvm{flex:1;min-height:0;overflow:auto;padding:16px 20px;border:1px solid var(--line);border-radius:12px}
-.service-jvm .jvm-bar button,.quick-tools .jvm-tab[aria-pressed=true]{color:var(--accent-text);background:var(--tint)}
+.service-jvm,.service-policy{flex:1;min-height:0;overflow:auto;padding:16px 20px;border:1px solid var(--line);border-radius:12px}
+.service-jvm .jvm-bar button,.quick-tools button[aria-pressed=true]{color:var(--accent-text);background:var(--tint)}
+.service-policy { display:flex; flex-direction:column; padding-block:12px 0; font-size:13px }
+.service-policy .policy-toolbar { flex:none; border-bottom:1px solid var(--line); padding-bottom:11px; gap:14px }
+.policy-toolbar b { flex:none; font-size:14px }
+.policy-toolbar [role=status] { color:var(--accent-text); line-height:1.5 }
+.policy-toolbar .error { padding:4px 8px }
+.policy-toolbar button { min-height:30px; height:30px; padding-inline:12px }
+.service-policy .policy-form {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-content:start; align-items:start;
+  gap:20px 32px; overflow:auto; scroll-padding-block:12px; margin-inline:-6px; padding:16px 6px 20px;
+}
+.policy-group { display:grid; gap:15px; min-width:0 }
+.service-policy .policy-group { gap:12px }
+.service-policy label { flex:1; min-width:0 }
+.service-policy input:not([type=checkbox]) { display:block; width:100%; margin-top:6px; background:var(--surface) }
+.service-policy :is(select,input) { padding:7px 10px }
+.service-policy .check-option { display:flex; align-items:center; gap:8px }
+.service-policy .check-option input { margin:0 }
+.service-policy .health-settings { min-width:0 }
+.service-policy .health-settings input { margin:0 }
+.service-policy .health-settings button,.service-policy .metrics-auth button { color:var(--accent-text); background:var(--tint); min-height:29px }
+.service-policy .policy-form small { display:block; line-height:1.6; overflow-wrap:anywhere }
+.service-policy :is(.health-settings,.metrics-auth)>small { margin-top:6px }
+@container (max-width:760px) {
+  .service-policy .policy-form { grid-template-columns:minmax(0,1fr); gap:16px }
+}
 .health-flag{color:#eda12a;display:inline-flex;align-items:center;flex:none}.health-flag svg{width:15px;height:15px}.health-settings{padding:10px 12px;border:1px solid var(--line);border-radius:8px}.health-settings summary{cursor:pointer;font-weight:600}.health-settings label{display:flex;align-items:center;justify-content:space-between;margin:8px 0}.health-settings input{max-width:108px}

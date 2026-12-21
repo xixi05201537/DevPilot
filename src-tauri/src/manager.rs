@@ -264,6 +264,37 @@ impl Spec {
     fn java(&self) -> bool {
         self.service.manual.is_none() && self.service.dir != "@web"
     }
+    #[cfg(target_os = "macos")]
+    pub fn uses_jdk(&self) -> bool {
+        self.java()
+            || self.service.kind == "Java"
+            || self.service.manual.as_ref().is_some_and(|m| {
+                matches!(
+                    m.command.split_whitespace().next(),
+                    Some("java" | "javac" | "mvn" | "./mvnw" | "gradle" | "./gradlew")
+                )
+            })
+    }
+    #[cfg(target_os = "macos")]
+    fn resolve_jdk(mut self) -> Result<Self, String> {
+        if !self.uses_jdk() {
+            return Ok(self);
+        }
+        let rt = self.rt();
+        let home = if self.jdk.is_empty() && rt.env.contains_key("JAVA_HOME") {
+            Some(crate::studio::resolve(
+                &self.root,
+                &rt.profile,
+                &rt.env,
+                "JAVA_HOME",
+                &mut vec![],
+            )?)
+        } else {
+            None
+        };
+        self.jdk = crate::mac_jdk::select(&self.jdk, home.as_deref())?;
+        Ok(self)
+    }
     fn command(&self, task: Task) -> Result<(Command, String, Option<Image>), String> {
         let mut image = None;
         let root = Path::new(&self.root);
@@ -375,12 +406,6 @@ impl Spec {
                 }
                 image = Some(isolated);
             }
-            if !self.jdk.is_empty() {
-                if !bin.is_dir() {
-                    return Err(format!("JDK 目录无效：{}", self.jdk));
-                }
-                cmd.env("JAVA_HOME", &self.jdk);
-            }
         }
         if rt.offline {
             if task == Task::Build {
@@ -391,6 +416,18 @@ impl Spec {
                 .env("CARGO_NET_OFFLINE", "true")
                 .env("GOPROXY", "off");
         }
+        #[cfg(target_os = "macos")]
+        let rt = {
+            let mut rt = rt;
+            if self.uses_jdk() {
+                // Profile interpolation and wrapper scripts must see the same JDK.
+                rt.env.insert("JAVA_HOME".into(), self.jdk.clone());
+                if let Some(path) = rt.env.get_mut("PATH") {
+                    path.insert_str(0, "${JAVA_HOME}/bin:");
+                }
+            }
+            rt
+        };
         rt.prepare(&mut cmd, &self.jdk)?;
         crate::studio::inject(&mut cmd, &self.root, &rt)?;
         if cmd.get_current_dir().is_none() {
@@ -482,6 +519,9 @@ impl Logs {
 }
 #[derive(Default, Clone, Serialize)]
 pub struct Status {
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub jdk: String,
     pub launch_seq: u64,
     pub edits: usize,
     pub tasks: Vec<(String, i64)>,
@@ -622,6 +662,8 @@ impl Slot {
         }
         self.state = Status {
             launch_seq: self.log_start,
+            #[cfg(target_os = "macos")]
+            jdk: spec.jdk.clone(),
             phase: match task {
                 Task::Build => "building",
                 Task::Run => "starting",
@@ -1037,6 +1079,15 @@ pub struct Manager {
     pub budget: u64,
 }
 impl Manager {
+    /// Resolve credential scope from the launched JVM, never from the scrape request.
+    pub fn metrics_service(&self, pid: u32) -> Option<(String, String)> {
+        self.slots
+            .values()
+            .filter_map(|slot| slot.proc.as_ref())
+            .find(|p| p.child.id() == pid && p.task == Task::Run && p.spec.java())
+            .map(|p| (p.spec.root.clone(), p.spec.service.dir.clone()))
+    }
+
     #[cfg(test)]
     pub fn begin_edit(&mut self, id: &str) -> Result<String, String> {
         self.register_edit(id, "MCP")
@@ -1183,6 +1234,20 @@ impl Manager {
             return slot.stop();
         }
         slot.update();
+        if op == "start" && slot.proc.as_ref().is_some_and(|p| p.task == Task::Run) {
+            return Ok(());
+        }
+        if slot.build.is_some() || slot.fallback.is_some() {
+            return Err("正在编译或验证新版本，请稍后重试".into());
+        }
+        // Pin the same JDK for the build fingerprint, wrapper and subsequent launch.
+        #[cfg(target_os = "macos")]
+        let spec = spec.resolve_jdk().inspect_err(|err| {
+            slot.fail(err);
+            if op == "validate" {
+                slot.state.validation = "failed".into();
+            }
+        })?;
         let web = spec.service.dir == "@web";
         let task = match op {
             "start" | "restart" if slot.proc.is_none() || op == "restart" => {
@@ -1203,12 +1268,6 @@ impl Manager {
             "install" if web => Task::Install,
             _ => return Err("该项目不支持此操作".into()),
         };
-        if op == "start" && slot.proc.as_ref().is_some_and(|p| p.task == Task::Run) {
-            return Ok(());
-        }
-        if slot.build.is_some() || slot.fallback.is_some() {
-            return Err("正在编译或验证新版本，请稍后重试".into());
-        }
         if task != Task::Install && !self.capacity(&spec, task == Task::Build) {
             let input = spec.java().then(|| source_id(&spec, true));
             let slot = self.slots.get_mut(&id).unwrap();
@@ -1652,6 +1711,50 @@ impl Drop for Manager {
 mod runtime_tests {
     use super::*;
     use std::{env, fs};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_gradle_and_launch_use_the_same_validated_jdk() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let jdk = root.join("test jdk");
+        fs::create_dir_all(jdk.join("bin")).unwrap();
+        symlink("/usr/bin/true", jdk.join("bin/java")).unwrap();
+        symlink("/usr/bin/true", jdk.join("bin/javac")).unwrap();
+        let wrapper = root.join("gradlew");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+test "$1" = ":services:gateway:bootJar" &&
+test "$JAVA_HOME" = "$PWD/test jdk" &&
+test "$(command -v java)" = "$JAVA_HOME/bin/java"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "root":root, "jdk":"", "args":[],
+            "service":{"dir":"services/gateway","name":"gateway","kind":"Gradle",
+                "class":"Gateway","module":"Java","profile":"",
+                "runtime":{"env":{"JAVA_HOME":jdk,"PATH":"/usr/bin:/bin"}}}
+        }))
+        .unwrap();
+        let mut spec = spec.resolve_jdk().unwrap();
+        let (mut build, _, _) = spec.command(Task::Build).unwrap();
+        assert!(build.status().unwrap().success());
+        let libs = root.join("services/gateway/build/libs");
+        fs::create_dir_all(&libs).unwrap();
+        fs::write(libs.join("gateway.jar"), "").unwrap();
+        let (run, _, _) = spec.command(Task::Run).unwrap();
+        assert_eq!(run.get_program(), jdk.join("bin/java"));
+
+        spec.jdk = "/usr".into();
+        let mut manager = Manager::default();
+        let id = spec.id();
+        assert!(manager.action(spec, "build").unwrap_err().contains("JDK"));
+        assert!(manager.slots[&id].build.is_none());
+    }
 
     #[test]
     fn dependency_order() {

@@ -14,6 +14,7 @@ import Hub from './Hub.vue'
 import HealthTip from './HealthTip.vue'
 import {useHealth} from './useHealth'
 import JvmMetrics from './JvmMetrics.vue'
+import ServiceSettings from './ServiceSettings.vue'
 import {studio,plans,templates,policyFor,scopeKey} from './studio'
 import LaunchPanel from './LaunchPanel.vue'
 import DependencyMap from './DependencyMap.vue'
@@ -25,12 +26,14 @@ import ProjectPicker from './ProjectPicker.vue'
 import { importedGroups, effectiveImports, memberIds, qualify, runGroup, cyclic, type Source, type GroupData } from './groups'
 import StatusFilter from './StatusFilter.vue'
 import ServiceIcon from './ServiceIcon.vue'
-import { labels, phaseHint, summary } from './status'
+import { formatCpu, labels, phaseHint, summary } from './status'
 import { sortable, reorder } from './sort'
 import { workbench } from './workbench'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
+
+const jdkHint = navigator.platform.includes('Mac') ? '留空自动查找 JDK' : '留空使用系统 PATH 中的 java'
 
 type Service = {
   optionalChosen?: boolean
@@ -71,7 +74,16 @@ type Status = Stats & {
 }
 type Line = { seq: number; time: string; kind: string; text: string }
 const load = (key: string) => localStorage.getItem(key) || ''
-const hub=ref(''),jvm=ref(false)
+const hub=ref('')
+const servicePanel = ref<'logs' | 'policy' | 'monitor'>('logs')
+const jvm = computed(() => servicePanel.value === 'monitor')
+const showingPolicy = computed(() => servicePanel.value === 'policy')
+const policyForm = ref<InstanceType<typeof ServiceSettings>>()
+async function showPolicySection(section: 'alerts' | 'auth') {
+  servicePanel.value = 'policy'
+  await nextTick()
+  policyForm.value?.reveal(section)
+}
 const previousPage=ref('')
 function settingsPage(show:boolean){
  if(show){if(hub.value!=='settings')previousPage.value=hub.value;hub.value='settings';max.value=false}
@@ -328,8 +340,8 @@ const stats = computed(() => [
   {
     n: 'Cpu',
     label: 'CPU 占用',
-    value: status.value?.cpu ?? '—',
-    unit: '%',
+    value: formatCpu(status.value?.cpu, ''),
+    unit: Number.isFinite(status.value?.cpu) ? '%' : '',
     color: '#079d83',
     data: history.value.cpu,
   },
@@ -868,7 +880,7 @@ async function bottom() {
 }
 watch([display, max], () => { if (follow.value && !selectingLogs()) bottom() })
 watch(activeId, () => {
-  jvm.value=false
+  servicePanel.value = 'logs'
   cursor.value = 0
   logs.value = []
   paused.value = false
@@ -885,8 +897,8 @@ watch(
   },
 )
 watch(root, () => { groupSearch.value = '' })
-watch([batch,hub,jvm], () => {
-  if (!batch.value && !hub.value && follow.value) bottom()
+watch([batch,hub,servicePanel], () => {
+  if (!batch.value && !hub.value && servicePanel.value === 'logs' && follow.value) bottom()
 })
 async function act(op: string, items: Service[]) {
   if (running.value || !project.value || !items.length) return
@@ -951,7 +963,7 @@ async function updateGit(){const folder=root.value;if(!folder)return;try{const d
  if(folder===root.value)git.value=data?.branch?'⑂ '+data.branch+(data.changed?' · '+data.changed+' 项更改':''):''}catch{if(folder===root.value)git.value=''}}
 watch(root,()=>{git.value='';updateGit()},{immediate:true})
 function analyzeVisible(){
- if(jvm.value){jvm.value=false;nextTick(analyzeVisible);return}
+ if(servicePanel.value !== 'logs'){servicePanel.value='logs';nextTick(analyzeVisible);return}
  if(!output.value||!selected.value)return
  try{
   const {lines,source}=readLogSelection(output.value)
@@ -1222,8 +1234,14 @@ onMounted(() => {
           <div class="bar quick-tools">
             <select aria-label="切换环境" :value="project.profileConfig?.mode||''" @change="changeProfile(($event.target as HTMLSelectElement).value)"><option value="">继承环境</option><option v-for="m in ['local','dev','test']" :key="m">{{m}}</option></select>
             <button class="ops-trigger" @click="ops='运行检查'" title="启动预检、资源与变更"><Icon n="Activity"/>运行检查{{branchChanges[root]?' •':''}}{{changedServices.length?' · '+changedServices.length:''}}</button>
-            <button title="打开当前服务策略" @click="prefs?.open('policy')"><Icon n="Settings2"/>服务策略</button>
-            <button v-if="!selected.manual && selected.dir!=='@web'" class="jvm-tab" :aria-pressed="jvm" @click="jvm=!jvm"><Icon :n="jvm?'Terminal':'Activity'"/>{{jvm?'返回运行日志':'服务监控'}}</button>
+            <button class="policy-tab" :title="showingPolicy ? '返回运行日志' : '打开当前服务策略'"
+              :aria-pressed="showingPolicy" @click="servicePanel = showingPolicy ? 'logs' : 'policy'">
+              <Icon :n="showingPolicy ? 'Terminal' : 'Settings2'"/>{{ showingPolicy ? '返回运行日志' : '服务策略' }}
+            </button>
+            <button v-if="!selected.manual && selected.dir!=='@web'" class="jvm-tab"
+              :aria-pressed="jvm" @click="servicePanel = jvm ? 'logs' : 'monitor'">
+              <Icon :n="jvm ? 'Terminal' : 'Activity'"/>{{ jvm ? '返回运行日志' : '服务监控' }}
+            </button>
             <small v-if="git" class="branch" :title="git">{{git}}</small>
             <button class="end" @click="quick('code')">VS Code</button><button title="打开项目目录" @click="quick('folder')"><Icon n="Folder"/></button>
             <button title="打开终端" @click="quick('terminal')"><Icon n="Terminal"/></button><button title="浏览器打开" :disabled="!realPort(selected)" @click="quick('browser')"><Icon n="Eye"/></button>
@@ -1276,14 +1294,14 @@ onMounted(() => {
               <Icon n="Hammer" />{{status?.rebuilding?'正在编译':live(selected)?'编译并重启':'编译并启动'}}
             </button>
           </div>
-          <HealthTip v-if="health[activeId]?.alerts.length" :key="activeId+'|'+health[activeId].started" :alerts="health[activeId].alerts" :java="!selected.manual && selected.dir!=='@web'" @monitor="jvm=true" @process="ops='进程树'" @settings="prefs?.open('policy')"/>
+          <HealthTip v-if="health[activeId]?.alerts.length" :key="activeId+'|'+health[activeId].started" :alerts="health[activeId].alerts" :java="!selected.manual && selected.dir!=='@web'" @monitor="servicePanel='monitor'" @process="ops='进程树'" @settings="showPolicySection('alerts')"/>
           <div v-if="sourceNote(status)" class="bar source-note" role="status" :class="{failed:status?.build_error&&!status?.edits}">
             <Icon :n="status?.edits?'Pencil':status?.build_error?'TriangleAlert':status?.rebuilding?'Hammer':'RefreshCw'"/>
             <span :title="sourceNote(status)">{{sourceNote(status)}}</span>
             <button v-if="status?.edits" class="end" @click="dialog('unlock')">解除锁定…</button>
             <button v-else-if="!status?.rebuilding && phase(selected)!=='waiting' && !selected.manual && selected.dir!=='@web'" class="end" @click="act('build',[selected])">{{status?.build_error?'重新编译':'确认编译并重启'}}</button>
           </div>
-          <template v-if="!display.compact || jvm">
+          <template v-if="!display.compact || servicePanel !== 'logs'">
           <small v-if="status?.last_failure" class="startup-note" :title="status.last_failure">最近失败 · {{status.last_failure}}</small>
           <div class="meta">
             <div v-for="[k,v] in details" :key="k" :data-field="k" :title="k+' · '+v"><small>{{k}}</small><code>{{v}}</code></div>
@@ -1306,10 +1324,13 @@ onMounted(() => {
           </div>
           <div class="log-size" title="上下拖动调整监控区域，双击重置" @pointerdown.prevent="resize($event,false)" @dblclick="layout.height=0"></div>
           </template>
-          <section v-if="jvm" class="service-jvm">
+          <section v-if="showingPolicy" class="service-policy" aria-label="服务策略">
+            <ServiceSettings ref="policyForm" :key="activeId" :project="project" :service="selected" tab="policy" embedded @save="persist"/>
+          </section>
+          <section v-else-if="jvm" class="service-jvm">
             <JvmMetrics :key="[activeId,status?.pid,status?.started].join('|')" :state="health[activeId]" :logs="logs" :start="status?.launch_seq ?? 0"
               :port="selected.policy?.metricsPort || selected.ports?.Actuator || (selected.policy?.health==='actuator' && selected.policy.port) || realPort(selected)"
-              @refresh="refreshJvm(activeId)" @inspect="inspectThreads(activeId)"/>
+              @refresh="refreshJvm(activeId)" @inspect="inspectThreads(activeId)" @configure-auth="showPolicySection('auth')"/>
           </section>
           <section v-else class="console" :class="{ max }">
             <div class="bar">
@@ -1484,7 +1505,7 @@ onMounted(() => {
                     >
                   </td>
                   <td>{{ realPort(s) || '—' }}</td>
-                  <td>{{ state(s).cpu == null ? '—' : state(s).cpu + '%' }}</td>
+                  <td>{{ formatCpu(state(s).cpu) }}</td>
                   <td>{{ state(s).memory == null ? '—' : state(s).memory + ' MB' }}</td>
                   <td>
                     <div class="bar">
@@ -1679,7 +1700,7 @@ onMounted(() => {
               潜在端口冲突　{{ warn }}
             </div>
             <label v-if="preview.services.some((s) => !s.manual && s.dir !== '@web')"
-              >项目 JDK 目录<input v-model="preview.jdk" placeholder="留空使用系统 PATH 中的 java"
+              >项目 JDK 目录<input v-model="preview.jdk" :placeholder="jdkHint"
             /></label>
             <div class="bar actions">
               <small v-if="problem" class="error">{{problem}}</small><small v-else-if="!preview.services.length">请至少勾选一个入口。</small>
@@ -1703,7 +1724,7 @@ onMounted(() => {
         </template>
         <form v-else-if="modal === 'config' && config" @submit.prevent="save">
           <small>{{ config.class }}</small>
-          <label>JDK 目录（项目共用）<input v-model="javaHome" placeholder="留空使用系统 PATH" /></label>
+          <label>JDK 目录（项目共用）<input v-model="javaHome" :placeholder="jdkHint" /></label>
           <div class="bar">
             <label
               >Spring Profile<input v-model.trim="config.profile" placeholder="继承项目配置" /></label
